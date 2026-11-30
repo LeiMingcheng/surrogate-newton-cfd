@@ -8,10 +8,11 @@ the corrected physical field back into the next bridge scheduler step.
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import importlib
 import json
 from pathlib import Path
+import time
 from typing import Any, Iterable, Mapping
 
 import numpy as np
@@ -22,23 +23,31 @@ from NK_resume import (
     ExportResult,
     ManifestRunResult,
     NKWorkPlan,
+    ResidentWarmPoolController,
     ResumeCase,
     SolverPreset,
     build_fsb_case,
     create_pipeline,
     load_projection_result_dict,
     normalize_force_coefficients,
+    recovery_decision,
     run_manifest,
     alternating_plan,
+    write_manifest_run_summary,
 )
+from NK_resume.metrics import adflow_cmz_to_standard_cm
 from surrogate.data import UniformFlowInitializer
+from surrogate.evaluation import compute_recovery_endpoint_metrics
 from surrogate.inference.backends import FSBPredictorBackend
 from surrogate.inference.contracts import FSBPredictorConfig
+from surrogate.inference.loading import create_normalizer_from_config, load_experiment_config
 from surrogate.nk_resume.collectors import FSBOrdinalModelBatch, load_fsb_ordinal_model_batch
 from surrogate.nk_resume.alternating_state import (
     FSBAlternatingSchedulerState,
     write_alternating_scheduler_state,
 )
+from surrogate.physics.pde.wall_distance import compute_wall_distance
+from surrogate.physics.residual import PDEResidualCalculator
 
 
 ALTERNATING_FSB_NK_EXPERIMENT_SUMMARY_SCHEMA = "alternating_fsb_nk_experiment_summary_v1"
@@ -82,6 +91,17 @@ def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
         json.dump(_jsonable(payload), handle, indent=2, sort_keys=True)
         handle.write("\n")
     tmp.replace(path)
+
+
+def _write_array_lossless(path: Path, value: Any) -> str:
+    array = np.asarray(value)
+    if array.size == 0 or not np.all(np.isfinite(array)):
+        raise ContractError(f"Cannot persist empty/non-finite array: {path.name}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.stem}.tmp.npy")
+    np.save(tmp, array, allow_pickle=False)
+    tmp.replace(path)
+    return str(path)
 
 
 def _mpi_comm() -> Any:
@@ -269,6 +289,10 @@ def _benchmark_case_references(
     force_coefficients = normalize_force_coefficients(
         dict(payload.get("force_coefficients") or {})
     )
+    if "cmz" in force_coefficients:
+        force_coefficients["cm"] = float(
+            adflow_cmz_to_standard_cm(force_coefficients.pop("cmz"))
+        )
     final_total_residual = float(payload["final_total_residual"])
     final_l2_ratio = float(payload["l2_ratio"])
     if final_l2_ratio <= 0.0:
@@ -279,7 +303,7 @@ def _benchmark_case_references(
         "reference_totalr0": final_total_residual / final_l2_ratio,
         "final_total_residual": final_total_residual,
         "final_l2_ratio": final_l2_ratio,
-        "source": "benchmark_forces_json",
+        "source": "benchmark_current_bundle_forces_json",
         "forces_json_path": str(forces_path.resolve()),
     }
     return str(relative), flow_conditions, force_coefficients, residual_reference
@@ -323,6 +347,8 @@ class AlternatingFSBNKExperimentRequest:
     eta: float = 0.0
     noise_mode: str = "zeros"
     correction_steps: tuple[int, ...] | str = "all"
+    terminal_prediction_step: int | None = None
+    precomputed_terminal_state_dir: str | Path | None = None
     final_correction: bool = True
     cgns_root: str | Path = ""
     ranks_per_case: int = 8
@@ -335,10 +361,28 @@ class AlternatingFSBNKExperimentRequest:
         tuple[int, tuple[int, ...]], ...
     ] = ()
     transition_adaptive_threshold: float = 1.0e-4
+    transition_l2conv: float | None = None
+    transition_time_limit_s: float = 120.0
+    transition_nk_switch_tolerance: float = 1.0e-4
+    transition_fallback: bool = False
+    shadow_fallback: bool = False
     final_solver_preset: str = "nk"
     final_fixed_cycles: int = 6
     final_adaptive_cycles: tuple[int, ...] = ()
     final_adaptive_threshold: float = 1.0e-8
+    final_l2conv: float | None = None
+    final_time_limit_s: float = 120.0
+    total_solver_time_budget_s: float | None = None
+    final_nk_switch_tolerance: float = 1.0e-4
+    final_progress_gate: bool = False
+    progress_gate_min_ank_updates: int = 5
+    progress_gate_max_start_ratio: float = 0.50
+    progress_gate_confirmation_ank_updates: int = 6
+    progress_gate_confirmation_max_start_ratio: float = 0.30
+    progress_gate_max_step_ratio: float = 10.0
+    progress_gate_max_best_ratio: float = 10.0
+    progress_gate_rebound_override_start_ratio: float = 0.01
+    progress_gate_surrogate_recovery: bool = False
     l2conv: float = 1.0e-8
     executor: str = "sequential"
     pool_count: int = 0
@@ -402,6 +446,64 @@ class AlternatingFSBNKExperimentRequest:
             raise ContractError("transition_adaptive_threshold must be positive")
         if float(self.final_adaptive_threshold) <= 0.0:
             raise ContractError("final_adaptive_threshold must be positive")
+        for name in ("transition_l2conv", "final_l2conv"):
+            value = getattr(self, name)
+            if value is not None and float(value) <= 0.0:
+                raise ContractError(f"{name} must be positive when set")
+        for name in ("transition_time_limit_s", "final_time_limit_s"):
+            if float(getattr(self, name)) <= 0.0:
+                raise ContractError(f"{name} must be positive")
+        if self.total_solver_time_budget_s is not None:
+            if float(self.total_solver_time_budget_s) <= 0.0:
+                raise ContractError("total_solver_time_budget_s must be positive when set")
+            if not self.final_correction:
+                raise ContractError(
+                    "total_solver_time_budget_s requires final_correction"
+                )
+        if int(self.progress_gate_min_ank_updates) <= 0:
+            raise ContractError("progress_gate_min_ank_updates must be positive")
+        if int(self.progress_gate_confirmation_ank_updates) < 0:
+            raise ContractError(
+                "progress_gate_confirmation_ank_updates must be non-negative"
+            )
+        if (
+            int(self.progress_gate_confirmation_ank_updates) != 0
+            and int(self.progress_gate_confirmation_ank_updates)
+            <= int(self.progress_gate_min_ank_updates)
+        ):
+            raise ContractError(
+                "progress_gate_confirmation_ank_updates must exceed min updates"
+            )
+        for name in (
+            "progress_gate_max_start_ratio",
+            "progress_gate_confirmation_max_start_ratio",
+            "progress_gate_max_step_ratio",
+            "progress_gate_max_best_ratio",
+            "progress_gate_rebound_override_start_ratio",
+        ):
+            if float(getattr(self, name)) <= 0.0:
+                raise ContractError(f"{name} must be positive")
+        if self.final_progress_gate and SolverPreset(self.final_solver_preset) != SolverPreset.PROD:
+            raise ContractError("final_progress_gate requires final_solver_preset='prod'")
+        if self.progress_gate_surrogate_recovery:
+            if not self.final_progress_gate:
+                raise ContractError(
+                    "progress_gate_surrogate_recovery requires final_progress_gate"
+                )
+            if self.terminal_prediction_step is None:
+                raise ContractError(
+                    "progress_gate_surrogate_recovery requires terminal_prediction_step"
+                )
+            if self.total_solver_time_budget_s is None:
+                raise ContractError(
+                    "progress_gate_surrogate_recovery requires total_solver_time_budget_s"
+                )
+        for name in (
+            "transition_nk_switch_tolerance",
+            "final_nk_switch_tolerance",
+        ):
+            if float(getattr(self, name)) <= 0.0:
+                raise ContractError(f"{name} must be positive")
         if int(self.ranks_per_case) <= 0:
             raise ContractError("ranks_per_case must be positive")
         if int(self.pool_count) < 0:
@@ -414,6 +516,8 @@ class AlternatingFSBNKExperimentRequest:
             raise ContractError("wait_for_manifest_sec must be positive")
         if float(self.l2conv) <= 0.0:
             raise ContractError("l2conv must be positive")
+        if self.shadow_fallback and not self.transition_fallback:
+            raise ContractError("shadow_fallback requires transition_fallback")
         correction_steps = self.correction_steps
         if not isinstance(correction_steps, str):
             correction_steps = tuple(int(value) for value in correction_steps)
@@ -421,6 +525,22 @@ class AlternatingFSBNKExperimentRequest:
                 raise ContractError("correction_steps are 1-based and must be positive")
             if len(set(correction_steps)) != len(correction_steps):
                 raise ContractError("correction_steps must be unique")
+        if self.terminal_prediction_step is not None:
+            terminal_prediction_step = int(self.terminal_prediction_step)
+            if terminal_prediction_step <= 0:
+                raise ContractError("terminal_prediction_step must be positive when set")
+            object.__setattr__(
+                self,
+                "terminal_prediction_step",
+                terminal_prediction_step,
+            )
+        if (
+            self.precomputed_terminal_state_dir is not None
+            and self.terminal_prediction_step is None
+        ):
+            raise ContractError(
+                "precomputed_terminal_state_dir requires terminal_prediction_step"
+            )
         object.__setattr__(self, "ordinals", ordinals)
         object.__setattr__(self, "custom_timesteps", _int_tuple(self.custom_timesteps))
         object.__setattr__(self, "transition_adaptive_cycles", transition_adaptive_cycles)
@@ -449,6 +569,7 @@ class AlternatingFSBNKCaseArtifact:
     scheduler_state_path: str = ""
     pre_field_path: str = ""
     post_field_path: str = ""
+    selected_field_path: str = ""
     payload_path: str = ""
     result_path: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
@@ -465,6 +586,7 @@ class AlternatingFSBNKCaseArtifact:
             "scheduler_state_path": self.scheduler_state_path,
             "pre_field_path": self.pre_field_path,
             "post_field_path": self.post_field_path,
+            "selected_field_path": self.selected_field_path,
             "payload_path": self.payload_path,
             "result_path": self.result_path,
             "metadata": dict(self.metadata),
@@ -540,9 +662,18 @@ class _AlternatingContext:
     x1: torch.Tensor
     x_t: torch.Tensor
     latest_field: np.ndarray | None = None
+    shadow_x_t: torch.Tensor | None = None
+    shadow_source_step: int | None = None
+    terminal_bridge_x_t: torch.Tensor | None = None
+    terminal_bridge_step_index: int | None = None
 
 
 def _build_backend(request: AlternatingFSBNKExperimentRequest) -> FSBPredictorBackend:
+    normalizer = None
+    if request.stats_path is not None:
+        config = load_experiment_config(request.config_path)
+        config.data.stats_path = str(request.stats_path)
+        normalizer = create_normalizer_from_config(config)
     return FSBPredictorBackend(
         FSBPredictorConfig(
             config_path=str(request.config_path),
@@ -553,7 +684,8 @@ def _build_backend(request: AlternatingFSBNKExperimentRequest) -> FSBPredictorBa
             custom_timesteps=list(request.custom_timesteps) if request.custom_timesteps else None,
             eta=float(request.eta),
             noise_mode=str(request.noise_mode),
-        )
+        ),
+        normalizer=normalizer,
     )
 
 
@@ -608,6 +740,12 @@ def _plan(
             name="alternating_transition",
             solver_preset=SolverPreset(request.transition_solver_preset),
         )
+    elif SolverPreset(request.transition_solver_preset) == SolverPreset.PROD:
+        transition_work = NKWorkPlan.ank_nk(
+            max_work=int(request.transition_fixed_cycles),
+            time_limit_s=float(request.transition_time_limit_s),
+            nk_switch_tolerance=float(request.transition_nk_switch_tolerance),
+        )
     else:
         transition_work = NKWorkPlan.fixed(
             int(request.transition_fixed_cycles),
@@ -620,10 +758,38 @@ def _plan(
             name="alternating_final",
             solver_preset=SolverPreset(request.final_solver_preset),
         )
+    elif SolverPreset(request.final_solver_preset) == SolverPreset.PROD:
+        final_work = NKWorkPlan.ank_nk(
+            max_work=int(request.final_fixed_cycles),
+            time_limit_s=float(request.final_time_limit_s),
+            nk_switch_tolerance=float(request.final_nk_switch_tolerance),
+        )
     else:
         final_work = NKWorkPlan.fixed(
             int(request.final_fixed_cycles),
             solver_preset=SolverPreset(request.final_solver_preset),
+        )
+    if request.final_progress_gate:
+        final_work = replace(
+            final_work,
+            metadata={
+                **final_work.metadata,
+                "progress_gate": {
+                    "min_ank_updates": int(request.progress_gate_min_ank_updates),
+                    "max_start_ratio": float(request.progress_gate_max_start_ratio),
+                    "confirmation_ank_updates": int(
+                        request.progress_gate_confirmation_ank_updates
+                    ),
+                    "confirmation_max_start_ratio": float(
+                        request.progress_gate_confirmation_max_start_ratio
+                    ),
+                    "max_step_ratio": float(request.progress_gate_max_step_ratio),
+                    "max_best_ratio": float(request.progress_gate_max_best_ratio),
+                    "rebound_override_start_ratio": float(
+                        request.progress_gate_rebound_override_start_ratio
+                    ),
+                },
+            },
         )
     return alternating_plan(
         transition_work=transition_work,
@@ -744,7 +910,13 @@ def _build_case(
             "collector": "run_alternating_fsb_nk_experiment",
         },
         options_version=2,
-        l2conv=float(request.l2conv),
+        l2conv=float(
+            request.transition_l2conv
+            if stage_kind == "transition" and request.transition_l2conv is not None
+            else request.final_l2conv
+            if stage_kind == "final" and request.final_l2conv is not None
+            else request.l2conv
+        ),
         ranks_per_case=int(request.ranks_per_case),
         mpi_launcher=request.mpi_launcher,
         mpi_omp_threads=int(request.mpi_omp_threads),
@@ -786,31 +958,33 @@ def _predict_transition(
     context: _AlternatingContext,
     timesteps: torch.Tensor,
     step_index: int,
+    x_t: torch.Tensor | None = None,
 ) -> tuple[np.ndarray, torch.Tensor, FSBAlternatingSchedulerState]:
+    sample = context.x_t if x_t is None else x_t
     t_current = int(timesteps[step_index].item())
     t_next = int(timesteps[step_index + 1].item())
     t_batch = torch.full(
-        (context.x_t.shape[0],),
+        (sample.shape[0],),
         t_current,
         device=engine.device,
         dtype=torch.long,
     )
     with torch.no_grad():
         model_output = engine._predict_model(
-            noisy_fields=context.x_t,
+            noisy_fields=sample,
             timesteps=t_batch,
             geometry=context.geometry,
             flow_conditions=context.flow_conditions,
             coords=context.coords,
         )
-        pred_x0 = engine.i2sb_scheduler.reconstruct_x0(context.x_t, model_output, t_batch)
+        pred_x0 = engine.i2sb_scheduler.reconstruct_x0(sample, model_output, t_batch)
         if engine.project_x0_to_physical_bounds:
             pred_x0 = engine._project_x0_to_physical_bounds(pred_x0)
         physical = engine._physical_from_norm(pred_x0)
         scheduler_state = FSBAlternatingSchedulerState(
             resolved_timesteps=timesteps.detach().cpu(),
             target_step=int(step_index),
-            x_t_before_step=context.x_t.detach().cpu(),
+            x_t_before_step=sample.detach().cpu(),
             x1_norm=context.x1.detach().cpu(),
             t_current=t_current,
             t_next=t_next,
@@ -848,10 +1022,52 @@ def _advance_context(
     context.latest_field = np.asarray(field_physical, dtype=np.float64)
 
 
+def _load_precomputed_terminal_states(
+    *,
+    request: AlternatingFSBNKExperimentRequest,
+    backend: Any,
+    contexts: tuple[_AlternatingContext, ...],
+    timesteps: torch.Tensor,
+) -> None:
+    terminal_prediction_step = int(request.terminal_prediction_step or 0)
+    step_index = terminal_prediction_step - 1
+    state_root = Path(request.precomputed_terminal_state_dir or "")
+    for context in contexts:
+        ordinal = int(context.batch.ordinal)
+        ordinal_dir = state_root / f"ordinal{ordinal:04d}"
+        field_value = np.load(ordinal_dir / "fsb_x0.npy", allow_pickle=False)
+        bridge_value = np.load(
+            ordinal_dir / "bridge_latent_t40.npy",
+            allow_pickle=False,
+        )
+        field_tensor = _field_tensor(
+            backend.engine,
+            field_value,
+            dtype=context.x_t.dtype,
+        )
+        bridge_tensor = _field_tensor(
+            backend.engine,
+            bridge_value,
+            dtype=context.x_t.dtype,
+        )
+        if tuple(field_tensor.shape) != tuple(context.x_t.shape):
+            raise ContractError(
+                f"precomputed fsb_x0 shape mismatch for ordinal {ordinal}: "
+                f"{tuple(field_tensor.shape)} != {tuple(context.x_t.shape)}"
+            )
+        if tuple(bridge_tensor.shape) != tuple(context.x_t.shape):
+            raise ContractError(
+                f"precomputed t40 latent shape mismatch for ordinal {ordinal}: "
+                f"{tuple(bridge_tensor.shape)} != {tuple(context.x_t.shape)}"
+            )
+        context.terminal_bridge_x_t = bridge_tensor.detach().clone()
+        context.terminal_bridge_step_index = step_index
+        context.x_t = backend.engine._norm_from_physical(field_tensor)
+        context.latest_field = np.asarray(field_value, dtype=np.float64)
+
+
 def _write_field(path: Path, field_value: Any) -> str:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    np.save(path, np.asarray(field_value, dtype=np.float64))
-    return str(path)
+    return _write_array_lossless(path, np.asarray(field_value, dtype=np.float64))
 
 
 def _run_manifest_for_stage(
@@ -860,9 +1076,26 @@ def _run_manifest_for_stage(
     comm: Any,
     manifest_path: str,
     summary_path: Path,
+    resident_controller: ResidentWarmPoolController | None = None,
 ) -> ManifestRunResult:
     manifest_path = str(_comm_bcast(comm, manifest_path, root=0))
     _comm_barrier(comm)
+    if resident_controller is not None:
+        execution = resident_controller.project(
+            manifest_path,
+            output_dir=summary_path.parent / f"{summary_path.stem}.resident_runtime",
+        )
+        result_dicts = [
+            load_projection_result_dict(result_path)
+            for result_path in execution.result_paths
+        ]
+        return write_manifest_run_summary(
+            manifest_path=manifest_path,
+            executor=request.executor,
+            execution=execution,
+            result_dicts=result_dicts,
+            summary_path=summary_path,
+        )
     kwargs: dict[str, Any] = {
         "executor": request.executor,
         "ranks_per_case": int(request.ranks_per_case),
@@ -961,12 +1194,307 @@ def _post_fields_from_run(
     return tuple(fields), tuple(post_paths)
 
 
+def _solver_wall_secs_from_run(
+    *,
+    cases: tuple[ResumeCase, ...],
+    run_result: ManifestRunResult,
+    state_name: str,
+) -> tuple[float, ...]:
+    if len(cases) != len(run_result.result_paths):
+        raise ContractError(
+            f"alternating solver timing count mismatch: cases={len(cases)}, "
+            f"results={len(run_result.result_paths)}"
+        )
+    values: list[float] = []
+    for case, result_path in zip(cases, run_result.result_paths):
+        result = load_projection_result_dict(result_path)
+        if str(result.get("case_id") or "") != case.case_id:
+            raise ContractError(
+                f"alternating timing case_id does not match {case.case_id!r}: "
+                f"{result.get('case_id')!r}"
+            )
+        stage = next(
+            item
+            for item in result["stages"]
+            if str(item.get("name") or "").strip().lower() == state_name
+        )
+        solver_wall_sec = float(stage["timing"]["solver_wall_sec"])
+        if not np.isfinite(solver_wall_sec) or solver_wall_sec < 0.0:
+            raise ContractError(
+                f"Invalid solver_wall_sec for {case.case_id}: {solver_wall_sec}"
+            )
+        values.append(solver_wall_sec)
+    return tuple(values)
+
+
+def _progress_gates_from_run(
+    *,
+    cases: tuple[ResumeCase, ...],
+    run_result: ManifestRunResult,
+    state_name: str,
+) -> tuple[dict[str, Any], ...]:
+    if len(cases) != len(run_result.result_paths):
+        raise ContractError(
+            f"alternating progress-gate count mismatch: cases={len(cases)}, "
+            f"results={len(run_result.result_paths)}"
+        )
+    records: list[dict[str, Any]] = []
+    for case, result_path in zip(cases, run_result.result_paths):
+        result = load_projection_result_dict(result_path)
+        if str(result.get("case_id") or "") != case.case_id:
+            raise ContractError(
+                f"alternating progress-gate case_id does not match {case.case_id!r}: "
+                f"{result.get('case_id')!r}"
+            )
+        stage = next(
+            item
+            for item in result["stages"]
+            if str(item.get("name") or "").strip().lower() == state_name
+        )
+        gate = dict(stage["metrics"]["solver_work"].get("progress_gate") or {})
+        if not gate:
+            raise ContractError(
+                f"Missing solver-internal progress gate for {case.case_id}"
+            )
+        records.append(gate)
+    return tuple(records)
+
+
+def _configure_fallback_calculator(device: str) -> PDEResidualCalculator:
+    calculator = PDEResidualCalculator(
+        backend="torch",
+        viscosity_mode="laminar+SA",
+        residual_norm_mode="standard",
+        weighting="uniform",
+        device=device,
+        gradient_method="adflow_6pt",
+    )
+    backend = calculator._calc
+    backend.residual_operator_use_dissipation_continuation = True
+    backend.residual_operator_diss_cont_magnitude = 2.0
+    backend.residual_operator_diss_cont_midpoint = 20.0
+    backend.residual_operator_diss_cont_sharpness = 3.0
+    backend.residual_operator_total_r = 1.0
+    backend.residual_operator_total_r0 = 1.0
+    return calculator
+
+
+def _native_history(stage_metrics: Mapping[str, Any]) -> tuple[float, ...]:
+    return tuple(
+        float(row["total_r"])
+        for call in stage_metrics["adflow_convergence_history"]["calls"]
+        for row in call["history"]["rows"]
+        if row.get("total_r") is not None
+    )
+
+
+def _evaluate_context_fields(
+    *,
+    calculator: PDEResidualCalculator,
+    contexts: tuple[_AlternatingContext, ...],
+    states: Mapping[str, np.ndarray],
+) -> dict[str, Any]:
+    coords = {
+        "center": np.stack(
+            [
+                _coords_array(context.batch.coords_center, name="coords_center")
+                for context in contexts
+            ]
+        ),
+        "vertex": np.stack(
+            [
+                _coords_array(context.batch.coords_vertex, name="coords_vertex")
+                for context in contexts
+            ]
+        ),
+    }
+    flow = np.stack([_flow_tuple(context.batch.flow_conditions) for context in contexts])
+    wall_distance = compute_wall_distance(
+        torch.as_tensor(
+            coords["center"], device=calculator.device, dtype=torch.float64
+        ),
+        torch.as_tensor(
+            coords["vertex"], device=calculator.device, dtype=torch.float64
+        ),
+        method="nearest_wall_segment",
+        compute_dtype=torch.float64,
+    )
+    first_state = next(iter(states.values()))
+    with torch.no_grad():
+        return compute_recovery_endpoint_metrics(
+            calculator,
+            dict(states),
+            coords,
+            flow,
+            residual_kwargs={
+                "weights": {
+                    "continuity": 1.0,
+                    "momentum_x": 1.0,
+                    "momentum_y": 1.0,
+                    "energy": 1.0,
+                    "turbulence": 1.0,
+                },
+                "wall_layers": int(first_state.shape[-2]),
+                "wall_distance": wall_distance,
+            },
+            dtype=torch.float64,
+        )
+
+
+def _select_transition_fields(
+    *,
+    calculator: PDEResidualCalculator,
+    contexts: tuple[_AlternatingContext, ...],
+    cases: tuple[ResumeCase, ...],
+    pre_fields: tuple[np.ndarray, ...],
+    post_fields: tuple[np.ndarray, ...],
+    run_result: ManifestRunResult,
+    state_name: str = "denoise",
+) -> tuple[tuple[np.ndarray, ...], tuple[dict[str, Any], ...]]:
+    states = {
+        "surrogate": np.stack(pre_fields),
+        "recovery": np.stack(post_fields),
+        # The endpoint API requires a reference state to define optional error
+        # fields. Recovery acceptance uses only residuals, forces, and the
+        # native trajectory, so the deployment path deliberately supplies the
+        # pre-correction field rather than a hidden CFD target.
+        "reference": np.stack(pre_fields),
+    }
+    evaluated = _evaluate_context_fields(
+        calculator=calculator,
+        contexts=contexts,
+        states=states,
+    )
+
+    selected: list[np.ndarray] = []
+    records: list[dict[str, Any]] = []
+    for index, (case, result_path, pre_field, post_field) in enumerate(
+        zip(cases, run_result.result_paths, pre_fields, post_fields)
+    ):
+        result = load_projection_result_dict(result_path)
+        stage = next(
+            item
+            for item in result["stages"]
+            if str(item.get("name") or "").strip().lower() == state_name
+        )
+        metrics = stage["metrics"]
+        solver_work = metrics["solver_work"]
+        pre_record = evaluated["states"]["surrogate"]
+        post_record = evaluated["states"]["recovery"]
+        post_forces = post_record["forces"]
+        decision = recovery_decision(
+            surrogate_state=pre_field,
+            recovered_state=post_field,
+            surrogate_torch_residual=float(pre_record["totalR"][index]),
+            recovered_torch_residual=float(post_record["totalR"][index]),
+            native_residual_history=_native_history(metrics),
+            recovered_forces={
+                name: float(post_forces[name][index])
+                for name in ("CL", "CD", "Cm", "CDp", "CDv")
+            },
+            termination=str(solver_work["termination"]),
+        )
+        selected.append(post_field if decision.accepted else pre_field)
+        records.append(
+            {
+                "case_id": case.case_id,
+                "ordinal": int(contexts[index].batch.ordinal),
+                **decision.to_dict(),
+            }
+        )
+    return tuple(selected), tuple(records)
+
+
+def _select_shadow_transition_fields(
+    *,
+    calculator: PDEResidualCalculator,
+    contexts: tuple[_AlternatingContext, ...],
+    corrected_fields: tuple[np.ndarray, ...],
+    shadow_fields: tuple[np.ndarray, ...],
+    maximum_corrected_over_shadow_residual: float = 2.0,
+) -> tuple[tuple[np.ndarray, ...], tuple[dict[str, Any], ...]]:
+    """Select the next FSB state using a broad reference-free shadow guard."""
+
+    states = {
+        "surrogate": np.stack(shadow_fields),
+        "recovery": np.stack(corrected_fields),
+        "reference": np.stack(shadow_fields),
+    }
+    evaluated = _evaluate_context_fields(
+        calculator=calculator,
+        contexts=contexts,
+        states=states,
+    )
+    shadow_record = evaluated["states"]["surrogate"]
+    corrected_record = evaluated["states"]["recovery"]
+    corrected_forces = corrected_record["forces"]
+    selected: list[np.ndarray] = []
+    records: list[dict[str, Any]] = []
+    for index, (context, corrected, shadow) in enumerate(
+        zip(contexts, corrected_fields, shadow_fields)
+    ):
+        shadow_residual = float(shadow_record["totalR"][index])
+        corrected_residual = float(corrected_record["totalR"][index])
+        if not np.isfinite(shadow_residual) or shadow_residual <= 0.0:
+            raise ContractError("shadow Torch residual must be finite and positive")
+        ratio = corrected_residual / shadow_residual
+        forces = {
+            name: float(corrected_forces[name][index])
+            for name in ("CL", "CD", "Cm", "CDp", "CDv")
+        }
+        accepted = True
+        reason = "corrected_branch_accepted"
+        if not np.isfinite(corrected).all():
+            accepted = False
+            reason = "nonfinite_corrected_branch"
+        elif np.any(corrected[..., 0, :, :] <= 0.0):
+            accepted = False
+            reason = "nonpositive_corrected_density"
+        elif np.any(corrected[..., 3, :, :] <= 0.0):
+            accepted = False
+            reason = "nonpositive_corrected_pressure"
+        elif not np.isfinite(corrected_residual):
+            accepted = False
+            reason = "nonfinite_corrected_residual"
+        elif ratio > float(maximum_corrected_over_shadow_residual):
+            accepted = False
+            reason = "corrected_residual_severe_rebound"
+        elif not all(np.isfinite(value) for value in forces.values()):
+            accepted = False
+            reason = "nonfinite_corrected_force"
+        elif forces["CD"] <= 0.0:
+            accepted = False
+            reason = "nonpositive_corrected_drag"
+        elif forces["CDv"] < 0.0:
+            accepted = False
+            reason = "negative_corrected_viscous_drag"
+        selected.append(corrected if accepted else shadow)
+        records.append(
+            {
+                "ordinal": int(context.batch.ordinal),
+                "accepted": accepted,
+                "reason": reason,
+                "selected_branch": "corrected" if accepted else "shadow_surrogate",
+                "shadow_torch_residual": shadow_residual,
+                "corrected_torch_residual": corrected_residual,
+                "corrected_over_shadow_residual": ratio,
+                "maximum_corrected_over_shadow_residual": float(
+                    maximum_corrected_over_shadow_residual
+                ),
+                "corrected_forces": forces,
+            }
+        )
+    return tuple(selected), tuple(records)
+
+
 def _merge_case_artifacts(
     artifacts: tuple[AlternatingFSBNKCaseArtifact, ...],
     *,
     export: ExportResult,
     run_result: ManifestRunResult,
     post_field_paths: tuple[str, ...],
+    selected_field_paths: tuple[str, ...] = (),
+    metadata_by_case: tuple[Mapping[str, Any], ...] = (),
 ) -> tuple[AlternatingFSBNKCaseArtifact, ...]:
     out: list[AlternatingFSBNKCaseArtifact] = []
     for index, artifact in enumerate(artifacts):
@@ -982,9 +1510,23 @@ def _merge_case_artifacts(
                 scheduler_state_path=artifact.scheduler_state_path,
                 pre_field_path=artifact.pre_field_path,
                 post_field_path=post_field_paths[index] if index < len(post_field_paths) else "",
+                selected_field_path=(
+                    selected_field_paths[index]
+                    if index < len(selected_field_paths)
+                    else post_field_paths[index]
+                    if index < len(post_field_paths)
+                    else ""
+                ),
                 payload_path=export.payload_paths[index] if index < len(export.payload_paths) else "",
                 result_path=run_result.result_paths[index] if index < len(run_result.result_paths) else "",
-                metadata=artifact.metadata,
+                metadata={
+                    **artifact.metadata,
+                    **(
+                        dict(metadata_by_case[index])
+                        if index < len(metadata_by_case)
+                        else {}
+                    ),
+                },
             )
         )
     return tuple(out)
@@ -1028,8 +1570,10 @@ def _stage_specs(
     return tuple(specs)
 
 
-def run_alternating_fsb_nk_experiment(
+def _run_alternating_fsb_nk_experiment(
     request: AlternatingFSBNKExperimentRequest,
+    *,
+    resident_controller: ResidentWarmPoolController | None = None,
 ) -> AlternatingFSBNKExperimentResult:
     """Run a clean FSB schedule with NK feedback after selected transitions."""
 
@@ -1051,7 +1595,37 @@ def run_alternating_fsb_nk_experiment(
             request.correction_steps,
             transition_count=transition_count,
         )
+        if request.shadow_fallback and any(
+            step_number >= transition_count for step_number in correction_steps
+        ):
+            raise ContractError(
+                "shadow_fallback requires one later FSB transition after every correction"
+            )
+        if request.terminal_prediction_step is not None:
+            terminal_prediction_step = int(request.terminal_prediction_step)
+            if terminal_prediction_step > transition_count:
+                raise ContractError(
+                    "terminal_prediction_step exceeds the resolved FSB transition count"
+                )
+            if any(
+                step_number >= terminal_prediction_step
+                for step_number in correction_steps
+            ):
+                raise ContractError(
+                    "all correction_steps must precede terminal_prediction_step"
+                )
         contexts = _prepare_contexts(backend=backend, batches=batches, timesteps=timesteps)
+        if request.precomputed_terminal_state_dir is not None:
+            if correction_steps:
+                raise ContractError(
+                    "precomputed terminal states require correction_steps=()"
+                )
+            _load_precomputed_terminal_states(
+                request=request,
+                backend=backend,
+                contexts=contexts,
+                timesteps=timesteps,
+            )
         stage_specs = _stage_specs(
             timesteps=timesteps,
             correction_steps=correction_steps,
@@ -1076,14 +1650,37 @@ def run_alternating_fsb_nk_experiment(
 
     if backend is None or timesteps is None:
         raise ContractError("primary alternating run has no backend or timesteps")
+    fallback_calculator = (
+        _configure_fallback_calculator(request.device)
+        if request.transition_fallback or request.progress_gate_surrogate_recovery
+        else None
+    )
     stage_by_step = {
         (str(spec["stage_kind"]), int(spec["step_number"])): spec for spec in stage_specs
     }
     state_dir = output_dir / "scheduler_state"
     field_dir = output_dir / "fields"
     stages: list[AlternatingFSBNKStageArtifact] = []
+    shadow_fallback_records: list[dict[str, Any]] = []
+    progress_gate_endpoint_records: list[dict[str, Any]] = []
+    solver_time_spent_by_ordinal = {
+        int(context.batch.ordinal): 0.0 for context in contexts
+    }
+    solver_time_budget_audit: dict[int, dict[str, Any]] = {
+        int(context.batch.ordinal): {
+            "ordinal": int(context.batch.ordinal),
+            "transition_solver_wall_sec": 0.0,
+            "final_requested_time_limit_s": float(request.final_time_limit_s),
+        }
+        for context in contexts
+    }
 
-    for step_index in range(transition_count):
+    prediction_step_indices = (
+        ()
+        if request.precomputed_terminal_state_dir is not None
+        else range(transition_count)
+    )
+    for step_index in prediction_step_indices:
         step_number = step_index + 1
         predicted: list[tuple[np.ndarray, torch.Tensor, FSBAlternatingSchedulerState]] = []
         for context in contexts:
@@ -1095,6 +1692,98 @@ def run_alternating_fsb_nk_experiment(
                     step_index=step_index,
                 )
             )
+
+        pending_indices = [
+            index
+            for index, context in enumerate(contexts)
+            if context.shadow_x_t is not None
+        ]
+        if pending_indices:
+            pending_contexts = tuple(contexts[index] for index in pending_indices)
+            shadow_predicted = tuple(
+                _predict_transition(
+                    engine=backend.engine,
+                    context=contexts[index],
+                    timesteps=timesteps,
+                    step_index=step_index,
+                    x_t=contexts[index].shadow_x_t,
+                )
+                for index in pending_indices
+            )
+            selected_shadow_fields, records = _select_shadow_transition_fields(
+                calculator=fallback_calculator,
+                contexts=pending_contexts,
+                corrected_fields=tuple(predicted[index][0] for index in pending_indices),
+                shadow_fields=tuple(item[0] for item in shadow_predicted),
+            )
+            for local_index, (context_index, record) in enumerate(
+                zip(pending_indices, records)
+            ):
+                context = contexts[context_index]
+                source_step = int(context.shadow_source_step or 0)
+                if step_number != source_step + 1:
+                    raise ContractError(
+                        "shadow fallback must be evaluated on the next FSB transition"
+                    )
+                corrected_path = _write_field(
+                    field_dir
+                    / f"ordinal{context.batch.ordinal:04d}.step{step_number:03d}.corrected_branch.npy",
+                    predicted[context_index][0],
+                )
+                shadow_path = _write_field(
+                    field_dir
+                    / f"ordinal{context.batch.ordinal:04d}.step{step_number:03d}.shadow_branch.npy",
+                    shadow_predicted[local_index][0],
+                )
+                chosen = (
+                    predicted[context_index]
+                    if bool(record["accepted"])
+                    else shadow_predicted[local_index]
+                )
+                predicted[context_index] = (
+                    selected_shadow_fields[local_index],
+                    chosen[1],
+                    chosen[2],
+                )
+                shadow_fallback_records.append(
+                    {
+                        **record,
+                        "source_correction_step": source_step,
+                        "evaluation_step": step_number,
+                        "corrected_branch_field_path": corrected_path,
+                        "shadow_branch_field_path": shadow_path,
+                    }
+                )
+                context.shadow_x_t = None
+                context.shadow_source_step = None
+            _write_json_atomic(
+                output_dir / f"shadow_fallback_step_{step_number:03d}.json",
+                {
+                    "schema_version": "alternating_shadow_fallback_v1",
+                    "evaluation_step": step_number,
+                    "maximum_corrected_over_shadow_residual": 2.0,
+                    "decisions": [
+                        record
+                        for record in shadow_fallback_records
+                        if int(record["evaluation_step"]) == step_number
+                    ],
+                },
+            )
+
+        if request.terminal_prediction_step == step_number:
+            t_current = int(timesteps[step_index].item())
+            t_next = int(timesteps[step_index + 1].item())
+            if request.progress_gate_surrogate_recovery and (t_current, t_next) != (40, 20):
+                raise ContractError(
+                    "The staged default contract requires its terminal latent at "
+                    f"t40 with the next bridge state t20; got t{t_current}->t{t_next}"
+                )
+            for context, (field_value, x0_norm, _state) in zip(contexts, predicted):
+                context.terminal_bridge_x_t = context.x_t.detach().clone()
+                context.terminal_bridge_step_index = step_index
+                context.x_t = x0_norm
+                context.latest_field = np.asarray(field_value, dtype=np.float64)
+            break
 
         spec = stage_by_step.get(("transition", step_number))
         if spec is None:
@@ -1168,13 +1857,69 @@ def run_alternating_fsb_nk_experiment(
             manifest_path=export.manifest_path,
             summary_path=output_dir
             / f"denoise_step_{step_number:03d}.{request.executor}.run_summary.json",
+            resident_controller=resident_controller,
         )
+        transition_solver_wall_secs = _solver_wall_secs_from_run(
+            cases=tuple(cases),
+            run_result=run_result,
+            state_name="denoise",
+        )
+        for context, solver_wall_sec in zip(contexts, transition_solver_wall_secs):
+            ordinal = int(context.batch.ordinal)
+            solver_time_spent_by_ordinal[ordinal] += float(solver_wall_sec)
+            solver_time_budget_audit[ordinal]["transition_solver_wall_sec"] = float(
+                solver_time_spent_by_ordinal[ordinal]
+            )
         post_fields, post_paths = _post_fields_from_run(
             cases=tuple(cases),
             run_result=run_result,
             state_name="denoise",
         )
-        for context, field_value in zip(contexts, post_fields):
+        selected_fields = post_fields
+        decision_records: tuple[dict[str, Any], ...] = ()
+        selected_paths = post_paths
+        if fallback_calculator is not None:
+            selected_fields, decision_records = _select_transition_fields(
+                calculator=fallback_calculator,
+                contexts=contexts,
+                cases=tuple(cases),
+                pre_fields=tuple(item[0] for item in predicted),
+                post_fields=post_fields,
+                run_result=run_result,
+            )
+            selected_paths = tuple(
+                _write_field(
+                    field_dir
+                    / f"ordinal{context.batch.ordinal:04d}.step{step_number:03d}.selected.npy",
+                    field_value,
+                )
+                for context, field_value in zip(contexts, selected_fields)
+            )
+            _write_json_atomic(
+                output_dir / f"transition_step_{step_number:03d}_fallback.json",
+                {
+                    "step_number": step_number,
+                    "policy": "NK_resume.recovery_decision.default",
+                    "decisions": decision_records,
+                },
+            )
+        if request.shadow_fallback:
+            for index, context in enumerate(contexts):
+                if not bool(decision_records[index]["accepted"]):
+                    continue
+                t_current = int(timesteps[step_index].item())
+                t_next = int(timesteps[step_index + 1].item())
+                with torch.no_grad():
+                    context.shadow_x_t = backend.engine.i2sb_scheduler.step_from_x0(
+                        timestep=t_current,
+                        x0=predicted[index][1],
+                        x1=context.x1,
+                        sample=context.x_t,
+                        timestep_next=t_next,
+                        eta=float(backend.engine.eta),
+                    )
+                context.shadow_source_step = step_number
+        for context, field_value in zip(contexts, selected_fields):
             x0_physical = _field_tensor(
                 backend.engine,
                 field_value,
@@ -1194,6 +1939,23 @@ def run_alternating_fsb_nk_experiment(
             export=export,
             run_result=run_result,
             post_field_paths=post_paths,
+            selected_field_paths=selected_paths,
+            metadata_by_case=tuple(
+                {
+                    "transition_solver_wall_sec": float(
+                        transition_solver_wall_secs[index]
+                    ),
+                    "cumulative_transition_solver_wall_sec": float(
+                        solver_time_spent_by_ordinal[int(context.batch.ordinal)]
+                    ),
+                    **(
+                        {"transition_fallback": decision_records[index]}
+                        if index < len(decision_records)
+                        else {}
+                    ),
+                }
+                for index, context in enumerate(contexts)
+            ),
         )
         stages.append(
             AlternatingFSBNKStageArtifact(
@@ -1210,14 +1972,23 @@ def run_alternating_fsb_nk_experiment(
             )
         )
 
+    final_artifacts_tuple: tuple[AlternatingFSBNKCaseArtifact, ...] = ()
+    recovery_artifacts_tuple: tuple[AlternatingFSBNKCaseArtifact, ...] = ()
+    recovery_fallback_records: tuple[dict[str, Any], ...] = ()
     final_spec = stage_by_step.get(("final", transition_count + 1))
     if final_spec is not None:
         final_cases: list[ResumeCase] = []
         final_artifacts: list[AlternatingFSBNKCaseArtifact] = []
         for context in contexts:
-            with torch.no_grad():
-                final_field = backend.engine._physical_from_norm(context.x_t)
-            field_value = _field_array(final_field, name="alternating final field")
+            if request.precomputed_terminal_state_dir is not None:
+                field_value = np.asarray(context.latest_field, dtype=np.float64)
+            else:
+                with torch.no_grad():
+                    final_field = backend.engine._physical_from_norm(context.x_t)
+                field_value = _field_array(
+                    final_field,
+                    name="alternating final field",
+                )
             context.latest_field = field_value
             pre_path = _write_field(
                 field_dir / f"ordinal{context.batch.ordinal:04d}.final.pre.npy",
@@ -1247,22 +2018,71 @@ def run_alternating_fsb_nk_experiment(
                     metadata={"stage_kind": "final"},
                 )
             )
+        final_time_limit_s_by_case_id: dict[str, float] | None = None
+        if request.total_solver_time_budget_s is not None:
+            total_budget = float(request.total_solver_time_budget_s)
+            final_time_limit_s_by_case_id = {}
+            for context, case in zip(contexts, final_cases):
+                ordinal = int(context.batch.ordinal)
+                remaining = total_budget - solver_time_spent_by_ordinal[ordinal]
+                if remaining <= 0.0:
+                    raise ContractError(
+                        "Intermediate correction exhausted the total solver-time budget "
+                        f"for ordinal {ordinal}: spent={solver_time_spent_by_ordinal[ordinal]:.6f}s, "
+                        f"budget={total_budget:.6f}s"
+                    )
+                final_time_limit_s_by_case_id[case.case_id] = float(remaining)
+                solver_time_budget_audit[ordinal][
+                    "final_requested_time_limit_s"
+                ] = float(remaining)
         final_export = create_pipeline().export_cases(
             tuple(final_cases),
             default_plan,
             output_dir=str(output_dir / "final_export"),
+            time_limit_s_by_case_id=final_time_limit_s_by_case_id,
         )
         final_run = _run_manifest_for_stage(
             request=request,
             comm=comm,
             manifest_path=final_export.manifest_path,
             summary_path=output_dir / f"final.{request.executor}.run_summary.json",
+            resident_controller=resident_controller,
         )
         final_post_fields, final_post_paths = _post_fields_from_run(
             cases=tuple(final_cases),
             run_result=final_run,
             state_name="final",
         )
+        final_solver_wall_secs = _solver_wall_secs_from_run(
+            cases=tuple(final_cases),
+            run_result=final_run,
+            state_name="final",
+        )
+        final_progress_gates = (
+            _progress_gates_from_run(
+                cases=tuple(final_cases),
+                run_result=final_run,
+                state_name="final",
+            )
+            if request.final_progress_gate
+            else tuple({} for _case in final_cases)
+        )
+        for context, solver_wall_sec in zip(contexts, final_solver_wall_secs):
+            ordinal = int(context.batch.ordinal)
+            solver_time_spent_by_ordinal[ordinal] += float(solver_wall_sec)
+            record = solver_time_budget_audit[ordinal]
+            record["final_solver_wall_sec"] = float(solver_wall_sec)
+            record["cumulative_solver_wall_sec"] = float(
+                solver_time_spent_by_ordinal[ordinal]
+            )
+            if request.total_solver_time_budget_s is not None:
+                record["total_solver_time_budget_s"] = float(
+                    request.total_solver_time_budget_s
+                )
+                record["actual_solver_time_overrun_s"] = float(
+                    record["cumulative_solver_wall_sec"]
+                    - float(request.total_solver_time_budget_s)
+                )
         for context, field_value in zip(contexts, final_post_fields):
             context.latest_field = np.asarray(field_value, dtype=np.float64)
         final_artifacts_tuple = _merge_case_artifacts(
@@ -1270,6 +2090,15 @@ def run_alternating_fsb_nk_experiment(
             export=final_export,
             run_result=final_run,
             post_field_paths=final_post_paths,
+            metadata_by_case=tuple(
+                {
+                    "solver_time_budget": dict(
+                        solver_time_budget_audit[int(context.batch.ordinal)]
+                    ),
+                    "progress_gate": final_progress_gates[index],
+                }
+                for index, context in enumerate(contexts)
+            ),
         )
         stages.append(
             AlternatingFSBNKStageArtifact(
@@ -1286,6 +2115,286 @@ def run_alternating_fsb_nk_experiment(
             )
         )
 
+        triggered_indices = tuple(
+            index
+            for index, gate in enumerate(final_progress_gates)
+            if bool(gate.get("triggered", False))
+        )
+        if request.progress_gate_surrogate_recovery and triggered_indices:
+            recovery_cases: list[ResumeCase] = []
+            recovery_artifacts: list[AlternatingFSBNKCaseArtifact] = []
+            recovery_bridge_paths: list[str] = []
+            recovery_contexts: list[_AlternatingContext] = []
+            for index in triggered_indices:
+                context = contexts[index]
+                if context.terminal_bridge_x_t is None:
+                    raise ContractError(
+                        "progress-gate recovery is missing its terminal bridge state"
+                    )
+                step_index = context.terminal_bridge_step_index
+                if step_index is None or step_index + 1 >= transition_count:
+                    raise ContractError(
+                        "progress-gate recovery requires one remaining FSB bridge transition"
+                    )
+                context.x_t = context.terminal_bridge_x_t
+                probe_field = final_post_fields[index]
+                probe_tensor = _field_tensor(
+                    backend.engine,
+                    probe_field,
+                    dtype=context.x_t.dtype,
+                )
+                probe_x0_norm = backend.engine._norm_from_physical(probe_tensor)
+                _advance_context(
+                    engine=backend.engine,
+                    context=context,
+                    timesteps=timesteps,
+                    step_index=step_index,
+                    x0_norm=probe_x0_norm,
+                    field_physical=probe_field,
+                )
+                bridge_field, _bridge_x0, _bridge_state = _predict_transition(
+                    engine=backend.engine,
+                    context=context,
+                    timesteps=timesteps,
+                    step_index=step_index + 1,
+                )
+                bridge_path = _write_field(
+                    field_dir
+                    / f"ordinal{context.batch.ordinal:04d}.progress_gate_bridge.pre.npy",
+                    bridge_field,
+                )
+                recovery_case = _build_case(
+                    request=request,
+                    batch=context.batch,
+                    target_normalizer=backend.normalizer,
+                    field_value=bridge_field,
+                    state_name="final",
+                    step_index=transition_count,
+                    step_number=transition_count + 1,
+                    stage_kind="progress_gate_recovery",
+                )
+                recovery_cases.append(recovery_case)
+                recovery_contexts.append(context)
+                recovery_bridge_paths.append(bridge_path)
+                recovery_artifacts.append(
+                    AlternatingFSBNKCaseArtifact(
+                        ordinal=context.batch.ordinal,
+                        case_id=recovery_case.case_id,
+                        step_number=transition_count + 2,
+                        step_index=transition_count,
+                        state_name="final",
+                        t_current=0,
+                        t_next=0,
+                        pre_field_path=bridge_path,
+                        metadata={
+                            "stage_kind": "progress_gate_recovery",
+                            "progress_gate": final_progress_gates[index],
+                            "surrogate_bridge": "x0_to_x20_to_x0",
+                        },
+                    )
+                )
+
+            total_budget = float(request.total_solver_time_budget_s)
+            recovery_time_limits: dict[str, float] = {}
+            for context, case in zip(recovery_contexts, recovery_cases):
+                ordinal = int(context.batch.ordinal)
+                remaining = total_budget - solver_time_spent_by_ordinal[ordinal]
+                if remaining <= 0.0:
+                    raise ContractError(
+                        "Progress-gate probe exhausted the total solver-time budget "
+                        f"for ordinal {ordinal}: "
+                        f"spent={solver_time_spent_by_ordinal[ordinal]:.6f}s, "
+                        f"budget={total_budget:.6f}s"
+                    )
+                recovery_time_limits[case.case_id] = float(remaining)
+                solver_time_budget_audit[ordinal][
+                    "progress_gate_recovery_requested_time_limit_s"
+                ] = float(remaining)
+
+            recovery_plan = _plan(
+                replace(
+                    request,
+                    final_progress_gate=False,
+                    progress_gate_surrogate_recovery=False,
+                )
+            )
+            recovery_export = create_pipeline().export_cases(
+                tuple(recovery_cases),
+                recovery_plan,
+                output_dir=str(output_dir / "progress_gate_recovery_export"),
+                time_limit_s_by_case_id=recovery_time_limits,
+            )
+            recovery_run = _run_manifest_for_stage(
+                request=request,
+                comm=comm,
+                manifest_path=recovery_export.manifest_path,
+                summary_path=output_dir
+                / f"progress_gate_recovery.{request.executor}.run_summary.json",
+                resident_controller=resident_controller,
+            )
+            recovery_post_fields, recovery_post_paths = _post_fields_from_run(
+                cases=tuple(recovery_cases),
+                run_result=recovery_run,
+                state_name="final",
+            )
+            recovery_selected_fields, recovery_fallback_records = (
+                _select_transition_fields(
+                    calculator=fallback_calculator,
+                    contexts=tuple(recovery_contexts),
+                    cases=tuple(recovery_cases),
+                    pre_fields=tuple(
+                        np.load(path, allow_pickle=False)
+                        for path in recovery_bridge_paths
+                    ),
+                    post_fields=recovery_post_fields,
+                    run_result=recovery_run,
+                    state_name="final",
+                )
+            )
+            # The deployed endpoint is a source reference, not a third copy of
+            # the same array. Preserve both raw candidates and point selection
+            # at the accepted source losslessly.
+            recovery_selected_paths = tuple(
+                recovery_post_paths[index]
+                if bool(recovery_fallback_records[index]["accepted"])
+                else recovery_bridge_paths[index]
+                for index in range(len(recovery_contexts))
+            )
+            _write_json_atomic(
+                output_dir / "progress_gate_recovery_fallback.json",
+                {
+                    "schema_version": "progress_gate_recovery_fallback_v1",
+                    "policy": "NK_resume.recovery_decision.default",
+                    "records": recovery_fallback_records,
+                },
+            )
+            recovery_solver_wall_secs = _solver_wall_secs_from_run(
+                cases=tuple(recovery_cases),
+                run_result=recovery_run,
+                state_name="final",
+            )
+            for context, field_value, solver_wall_sec in zip(
+                recovery_contexts,
+                recovery_selected_fields,
+                recovery_solver_wall_secs,
+            ):
+                ordinal = int(context.batch.ordinal)
+                context.latest_field = np.asarray(field_value, dtype=np.float64)
+                solver_time_spent_by_ordinal[ordinal] += float(solver_wall_sec)
+                record = solver_time_budget_audit[ordinal]
+                record["progress_gate_recovery_solver_wall_sec"] = float(
+                    solver_wall_sec
+                )
+                record["cumulative_solver_wall_sec"] = float(
+                    solver_time_spent_by_ordinal[ordinal]
+                )
+                record["actual_solver_time_overrun_s"] = float(
+                    solver_time_spent_by_ordinal[ordinal] - total_budget
+                )
+            recovery_artifacts_tuple = _merge_case_artifacts(
+                tuple(recovery_artifacts),
+                export=recovery_export,
+                run_result=recovery_run,
+                post_field_paths=recovery_post_paths,
+                selected_field_paths=recovery_selected_paths,
+                metadata_by_case=tuple(
+                    {
+                        "solver_time_budget": dict(
+                            solver_time_budget_audit[int(context.batch.ordinal)]
+                        ),
+                        "progress_gate_recovery_fallback": recovery_fallback_records[
+                            index
+                        ],
+                    }
+                    for index, context in enumerate(recovery_contexts)
+                ),
+            )
+            stages.append(
+                AlternatingFSBNKStageArtifact(
+                    stage_kind="progress_gate_recovery",
+                    step_number=transition_count + 2,
+                    step_index=transition_count,
+                    state_name="final",
+                    t_current=0,
+                    t_next=0,
+                    manifest_path=recovery_export.manifest_path,
+                    export=recovery_export,
+                    run=recovery_run,
+                    cases=recovery_artifacts_tuple,
+                    metadata={"surrogate_bridge": "x0_to_x20_to_x0"},
+                )
+            )
+
+            recovery_path_by_ordinal = {
+                int(context.batch.ordinal): path
+                for context, path in zip(recovery_contexts, recovery_selected_paths)
+            }
+            recovery_raw_path_by_ordinal = {
+                int(context.batch.ordinal): path
+                for context, path in zip(recovery_contexts, recovery_post_paths)
+            }
+            recovery_fallback_by_ordinal = {
+                int(record["ordinal"]): record
+                for record in recovery_fallback_records
+            }
+            bridge_path_by_ordinal = {
+                int(context.batch.ordinal): path
+                for context, path in zip(recovery_contexts, recovery_bridge_paths)
+            }
+        else:
+            recovery_path_by_ordinal = {}
+            recovery_raw_path_by_ordinal = {}
+            recovery_fallback_by_ordinal = {}
+            bridge_path_by_ordinal = {}
+
+        if request.final_progress_gate:
+            for index, context in enumerate(contexts):
+                ordinal = int(context.batch.ordinal)
+                recovered = ordinal in recovery_path_by_ordinal
+                triggered = bool(final_progress_gates[index].get("triggered", False))
+                if triggered and not recovered:
+                    raise ContractError(
+                        "A triggered staged probe is incomplete without its "
+                        f"bridge+fresh recovery: ordinal={ordinal}"
+                    )
+                if recovered and bool(
+                    recovery_fallback_by_ordinal[ordinal]["accepted"]
+                ):
+                    selected_branch = "surrogate_bridge_then_ank_nk"
+                    selected_source_role = "recovery_raw_post"
+                elif recovered:
+                    selected_branch = "surrogate_bridge_fallback"
+                    selected_source_role = "bridge_pre"
+                else:
+                    selected_branch = "direct_uninterrupted_ank_nk"
+                    selected_source_role = "probe_raw_post"
+                progress_gate_endpoint_records.append(
+                    {
+                        "ordinal": ordinal,
+                        "progress_gate": final_progress_gates[index],
+                        "selected_branch": selected_branch,
+                        "probe_post_field_path": final_post_paths[index],
+                        "bridge_pre_field_path": bridge_path_by_ordinal.get(ordinal),
+                        "recovery_raw_post_field_path": (
+                            recovery_raw_path_by_ordinal.get(ordinal)
+                        ),
+                        "selected_source_role": selected_source_role,
+                        "selected_post_field_path": recovery_path_by_ordinal.get(
+                            ordinal, final_post_paths[index]
+                        ),
+                        "solver_time_budget": dict(
+                            solver_time_budget_audit[ordinal]
+                        ),
+                    }
+                )
+            _write_json_atomic(
+                output_dir / "progress_gate_endpoint_selection.json",
+                {
+                    "schema_version": "progress_gated_staged_endpoint_selection_v1",
+                    "records": progress_gate_endpoint_records,
+                },
+            )
+
     result = AlternatingFSBNKExperimentResult(
         output_dir=str(output_dir),
         ordinals=request.ordinals,
@@ -1301,6 +2410,17 @@ def run_alternating_fsb_nk_experiment(
             "checkpoint_path": "" if request.checkpoint_path is None else str(request.checkpoint_path),
             "device": request.device,
             "custom_timesteps": [int(v) for v in request.custom_timesteps],
+            "terminal_prediction_step": request.terminal_prediction_step,
+            "precomputed_terminal_state_dir": (
+                None
+                if request.precomputed_terminal_state_dir is None
+                else str(request.precomputed_terminal_state_dir)
+            ),
+            "executed_fsb_prediction_count": int(
+                0
+                if request.precomputed_terminal_state_dir is not None
+                else (request.terminal_prediction_step or transition_count)
+            ),
             "transition_solver_preset": str(request.transition_solver_preset),
             "transition_fixed_cycles": int(request.transition_fixed_cycles),
             "transition_adaptive_cycles": [
@@ -1313,14 +2433,156 @@ def run_alternating_fsb_nk_experiment(
             "transition_adaptive_threshold": float(
                 request.transition_adaptive_threshold
             ),
+            "transition_l2conv": float(
+                request.l2conv
+                if request.transition_l2conv is None
+                else request.transition_l2conv
+            ),
+            "transition_time_limit_s": float(request.transition_time_limit_s),
+            "transition_nk_switch_tolerance": float(
+                request.transition_nk_switch_tolerance
+            ),
+            "transition_fallback": bool(request.transition_fallback),
+            "shadow_fallback": bool(request.shadow_fallback),
+            "shadow_fallback_policy": (
+                {
+                    "schema_version": "alternating_shadow_fallback_v1",
+                    "evaluation_delay_fsb_transitions": 1,
+                    "maximum_corrected_over_shadow_residual": 2.0,
+                    "requires_immediate_transition_fallback_acceptance": True,
+                    "reference_cfd_used": False,
+                }
+                if request.shadow_fallback
+                else None
+            ),
+            "shadow_fallback_decisions": shadow_fallback_records,
             "final_solver_preset": str(request.final_solver_preset),
             "final_fixed_cycles": int(request.final_fixed_cycles),
             "final_adaptive_cycles": [int(value) for value in request.final_adaptive_cycles],
             "final_adaptive_threshold": float(request.final_adaptive_threshold),
+            "final_l2conv": float(
+                request.l2conv if request.final_l2conv is None else request.final_l2conv
+            ),
+            "final_time_limit_s": float(request.final_time_limit_s),
+            "total_solver_time_budget_s": (
+                None
+                if request.total_solver_time_budget_s is None
+                else float(request.total_solver_time_budget_s)
+            ),
+            "solver_time_budget_policy": (
+                "per_case_actual_transition_solver_time_transfer"
+                if request.total_solver_time_budget_s is not None
+                else "independent_stage_time_limits"
+            ),
+            "solver_time_budget_by_ordinal": {
+                str(ordinal): record
+                for ordinal, record in solver_time_budget_audit.items()
+            },
+            "final_nk_switch_tolerance": float(request.final_nk_switch_tolerance),
+            "final_progress_gate": bool(request.final_progress_gate),
+            "progress_gate_policy": (
+                {
+                    "schema_version": "adflow_progress_gate_v1",
+                    "min_ank_updates": int(request.progress_gate_min_ank_updates),
+                    "max_start_ratio": float(request.progress_gate_max_start_ratio),
+                    "confirmation_ank_updates": int(
+                        request.progress_gate_confirmation_ank_updates
+                    ),
+                    "confirmation_max_start_ratio": float(
+                        request.progress_gate_confirmation_max_start_ratio
+                    ),
+                    "max_step_ratio": float(request.progress_gate_max_step_ratio),
+                    "max_best_ratio": float(request.progress_gate_max_best_ratio),
+                    "rebound_override_start_ratio": float(
+                        request.progress_gate_rebound_override_start_ratio
+                    ),
+                }
+                if request.final_progress_gate
+                else None
+            ),
+            "progress_gate_surrogate_recovery": bool(
+                request.progress_gate_surrogate_recovery
+            ),
+            "progress_gate_endpoint_records": progress_gate_endpoint_records,
+            "resident_pool_session": (
+                resident_controller.lifecycle_metadata()
+                if resident_controller is not None
+                else None
+            ),
         },
     )
     _write_json_atomic(
         summary_path,
+        {
+            "schema_version": ALTERNATING_FSB_NK_EXPERIMENT_SUMMARY_SCHEMA,
+            **result.to_dict(),
+        },
+    )
+    return result
+
+
+def run_alternating_fsb_nk_experiment(
+    request: AlternatingFSBNKExperimentRequest,
+) -> AlternatingFSBNKExperimentResult:
+    """Run alternating FSB/NK with one resident warm-pool session when requested."""
+
+    experiment_t0 = time.perf_counter()
+    if request.executor != "warm_pools":
+        result = _run_alternating_fsb_nk_experiment(request)
+        result = replace(
+            result,
+            metadata={
+                **result.metadata,
+                "experiment_wall_sec": float(time.perf_counter() - experiment_t0),
+            },
+        )
+        _write_json_atomic(
+            Path(result.summary_path),
+            {
+                "schema_version": ALTERNATING_FSB_NK_EXPERIMENT_SUMMARY_SCHEMA,
+                **result.to_dict(),
+            },
+        )
+        return result
+
+    pool_count = int(request.pool_count) or min(5, len(request.ordinals))
+    if pool_count > len(request.ordinals):
+        raise ContractError(
+            f"pool_count={pool_count} is larger than ordinal count={len(request.ordinals)}"
+        )
+    max_requests_per_worker = max(
+        7,
+        len(request.custom_timesteps),
+        int(request.n_inference_steps or 0) + 1,
+    )
+    controller = ResidentWarmPoolController(
+        ranks_per_case=int(request.ranks_per_case),
+        pool_count=pool_count,
+        mpi_launcher=str(request.mpi_launcher),
+        mpi_omp_threads=int(request.mpi_omp_threads),
+        output_dir=Path(request.output_dir) / "resident_warm_runtime",
+        ready_timeout_sec=float(request.ready_timeout_sec),
+        submit_timeout_sec=float(request.submit_timeout_sec),
+        max_requests_per_worker=max_requests_per_worker,
+    )
+    try:
+        controller.start()
+        result = _run_alternating_fsb_nk_experiment(
+            request,
+            resident_controller=controller,
+        )
+    finally:
+        controller.close()
+    result = replace(
+        result,
+        metadata={
+            **result.metadata,
+            "experiment_wall_sec": float(time.perf_counter() - experiment_t0),
+            "resident_pool_closed_after_experiment": True,
+        },
+    )
+    _write_json_atomic(
+        Path(result.summary_path),
         {
             "schema_version": ALTERNATING_FSB_NK_EXPERIMENT_SUMMARY_SCHEMA,
             **result.to_dict(),
@@ -1344,6 +2606,8 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eta", type=float, default=0.0)
     parser.add_argument("--noise-mode", default="zeros")
     parser.add_argument("--correction-steps", default="all")
+    parser.add_argument("--terminal-prediction-step", type=int)
+    parser.add_argument("--precomputed-terminal-state-dir")
     parser.add_argument("--no-final-correction", action="store_true")
     parser.add_argument("--cgns-root", default="")
     parser.add_argument("--ranks-per-case", type=int, default=8)
@@ -1362,10 +2626,36 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Per-step adaptive schedules, for example '5=1,2;6=1,2,3'",
     )
     parser.add_argument("--transition-adaptive-threshold", type=float, default=1.0e-4)
+    parser.add_argument("--transition-l2conv", type=float)
+    parser.add_argument("--transition-time-limit-sec", type=float, default=120.0)
+    parser.add_argument("--transition-nk-switch-tolerance", type=float, default=1.0e-4)
+    parser.add_argument("--transition-fallback", action="store_true")
+    parser.add_argument("--shadow-fallback", action="store_true")
     parser.add_argument("--final-solver-preset", choices=("none", "nk", "prod", "pseudo"), default="nk")
     parser.add_argument("--final-fixed-cycles", type=int, default=6)
     parser.add_argument("--final-adaptive-cycles", default="")
     parser.add_argument("--final-adaptive-threshold", type=float, default=1.0e-8)
+    parser.add_argument("--final-l2conv", type=float)
+    parser.add_argument("--final-time-limit-sec", type=float, default=120.0)
+    parser.add_argument("--total-solver-time-budget-sec", type=float)
+    parser.add_argument("--final-nk-switch-tolerance", type=float, default=1.0e-4)
+    parser.add_argument("--final-progress-gate", action="store_true")
+    parser.add_argument("--progress-gate-min-ank-updates", type=int, default=5)
+    parser.add_argument("--progress-gate-max-start-ratio", type=float, default=0.50)
+    parser.add_argument(
+        "--progress-gate-confirmation-ank-updates", type=int, default=6
+    )
+    parser.add_argument(
+        "--progress-gate-confirmation-max-start-ratio", type=float, default=0.30
+    )
+    parser.add_argument("--progress-gate-max-step-ratio", type=float, default=10.0)
+    parser.add_argument("--progress-gate-max-best-ratio", type=float, default=10.0)
+    parser.add_argument(
+        "--progress-gate-rebound-override-start-ratio",
+        type=float,
+        default=0.01,
+    )
+    parser.add_argument("--progress-gate-surrogate-recovery", action="store_true")
     parser.add_argument(
         "--executor",
         choices=("sequential", "pools", "warm_pools"),
@@ -1392,6 +2682,8 @@ def main(argv: list[str] | None = None) -> int:
             eta=float(args.eta),
             noise_mode=args.noise_mode,
             correction_steps=args.correction_steps,
+            terminal_prediction_step=args.terminal_prediction_step,
+            precomputed_terminal_state_dir=args.precomputed_terminal_state_dir,
             final_correction=not bool(args.no_final_correction),
             cgns_root=args.cgns_root,
             ranks_per_case=int(args.ranks_per_case),
@@ -1404,10 +2696,38 @@ def main(argv: list[str] | None = None) -> int:
                 args.transition_adaptive_cycles_by_step
             ),
             transition_adaptive_threshold=float(args.transition_adaptive_threshold),
+            transition_l2conv=args.transition_l2conv,
+            transition_time_limit_s=float(args.transition_time_limit_sec),
+            transition_nk_switch_tolerance=float(
+                args.transition_nk_switch_tolerance
+            ),
+            transition_fallback=bool(args.transition_fallback),
+            shadow_fallback=bool(args.shadow_fallback),
             final_solver_preset=args.final_solver_preset,
             final_fixed_cycles=int(args.final_fixed_cycles),
             final_adaptive_cycles=_parse_int_csv(args.final_adaptive_cycles),
             final_adaptive_threshold=float(args.final_adaptive_threshold),
+            final_l2conv=args.final_l2conv,
+            final_time_limit_s=float(args.final_time_limit_sec),
+            total_solver_time_budget_s=args.total_solver_time_budget_sec,
+            final_nk_switch_tolerance=float(args.final_nk_switch_tolerance),
+            final_progress_gate=bool(args.final_progress_gate),
+            progress_gate_min_ank_updates=int(args.progress_gate_min_ank_updates),
+            progress_gate_max_start_ratio=float(args.progress_gate_max_start_ratio),
+            progress_gate_confirmation_ank_updates=int(
+                args.progress_gate_confirmation_ank_updates
+            ),
+            progress_gate_confirmation_max_start_ratio=float(
+                args.progress_gate_confirmation_max_start_ratio
+            ),
+            progress_gate_max_step_ratio=float(args.progress_gate_max_step_ratio),
+            progress_gate_max_best_ratio=float(args.progress_gate_max_best_ratio),
+            progress_gate_rebound_override_start_ratio=float(
+                args.progress_gate_rebound_override_start_ratio
+            ),
+            progress_gate_surrogate_recovery=bool(
+                args.progress_gate_surrogate_recovery
+            ),
             executor=args.executor,
             pool_count=int(args.pool_count),
             ready_timeout_sec=float(args.ready_timeout_sec),

@@ -23,6 +23,26 @@ The check prints the five-channel field shape, (5, 84, 304), and pressure mean s
 
 For a fresh optimization-ready inference and correction run, use the Linux x86-64 NVIDIA path under [Deployment](deployment/README.md). The solver locks identify the corresponding ADflow and pyHyp builds. The packaged model check and the RAE2822 acceptance workflow have separate inputs and expected outputs.
 
+### Fresh airfoil prediction and correction
+
+Install the package and the locked solver stack using the instructions below.
+Extract the paper's airfoil demonstration and download the EMA checkpoint and
+turbulence statistics from the model repository.
+
+```bash
+surrogate-newton-airfoil --case ../airfoil-demo \
+  --checkpoint ../checkpoints/airfoil_2d/model.pt \
+  --stats ../checkpoints/airfoil_2d/turbulent-scale-stats.json \
+  --output airfoil-result
+```
+
+The predictor evaluates six deterministic bridge steps through t = 40/999.
+ADflow runs the approximate Newton–Krylov to Newton–Krylov correction with a
+12-second solver budget. Stalled progress can trigger one re-prediction at
+t = 20/999 within the remaining budget. Pass --no-repredict to run without
+that branch or --solver-budget to set the total correction budget in seconds.
+The result directory contains the field payload and convergence history.
+
 ## Scope
 
 Included:
@@ -67,8 +87,7 @@ The same lock file also pins upstream CGNS and cgnsutilities; the fetch script
 places all four sources in its requested solver-stack directory.
 
 See `solver-stack.lock.yaml` and [solver stack installation](docs/solver_stack.md)
-for the exact source revisions and the distinction between numerical-runtime
-changes and environment-dependent build fixes.
+for the locked revisions and the staged recovery patch applied during the build.
 
 ## Quick start
 
@@ -112,7 +131,7 @@ the same two filenames and bytes.
 
 The 362 MB checkpoint contains the EMA-applied model state used by inference.
 It intentionally excludes the optimizer, scheduler, training history, and
-non-EMA training weights from the 1.45 GB private resume checkpoint, so it
+non-EMA training weights from the training checkpoint, so it
 cannot resume training.
 
 Run the lightweight structural check:
@@ -140,7 +159,7 @@ default uninterrupted ADflow ANK-to-NK solve, while `repeated_nk` is the
 explicit cumulative Direct-NK controller. Detailed prerequisites and outputs
 are documented in [deployment/README.md](deployment/README.md).
 
-For internal interactive use, mount the optional external UIUC asset library
+For interactive use, mount the optional external UIUC asset library
 and start the loopback Web application:
 
 ```bash

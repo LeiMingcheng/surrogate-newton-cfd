@@ -185,7 +185,7 @@ The container runs as UID 10001. Its writable roots are `/runtime`,
 runtime user. When `/runtime` is a bind mount rather than the supplied named
 volume, give UID 10001 write permission on the host directory before launch.
 
-## Internal interactive demo
+## Interactive demo
 
 A runtime image rebuilt from the demo integration commit contains the
 `surrogate-newton-demo` entry point and `scripts/run_demo_local.sh`. Keep both

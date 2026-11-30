@@ -10,19 +10,24 @@ Force Coefficients Calculator
 - 支持包含 wake cut 的 C-grid：当壁面线包含远场 wake cut 段（通常 y≈0 且 x≫尾缘）
   时，会自动剔除该段，仅对翼型表面段积分（否则力矩等会出现偏差）
 
-无量纲化规范（与ADflow一致）：
+无量纲化规范（力积分与ADflow一致，Cm 在边界转换为项目标准）：
 - p' = p / p_inf  (无量纲压力)
 - 参考面积 S_ref = chord * 1 (2D翼型单位展长)
 - 参考弦长 c_ref = chord = 1.0
 
-NOTE: 这是Surrogate-Newton CFD surrogate框架中所有力系数计算的统一模块
-      所有CD/CL/Cm计算应使用此模块，不要使用经验公式
+NOTE: 这是PIR-DM surrogate框架中所有力系数计算的统一模块
+      Cm 固定为四分之一弦长参考点、抬头为正
 """
 
 from __future__ import annotations
 
 import numpy as np
 from typing import TYPE_CHECKING, Dict, Tuple, Optional, Union
+
+from surrogate.physics.forces.conventions import (
+    STANDARD_MOMENT_REFERENCE,
+    right_hand_cmz_to_standard_cm,
+)
 
 if TYPE_CHECKING:
     import torch
@@ -45,7 +50,7 @@ class ForceCoefficientsCalculator:
         gamma: float = 1.4,
         chord_ref: float = 1.0,
         area_ref: Optional[float] = None,
-        moment_center: Tuple[float, float] = (0.0, 0.0),
+        moment_center: Tuple[float, float] = STANDARD_MOMENT_REFERENCE,
         device: str = 'cpu'
     ):
         """
@@ -53,7 +58,7 @@ class ForceCoefficientsCalculator:
             gamma: 比热比
             chord_ref: 参考弦长
             area_ref: 参考面积；二维单位展向默认等于chord_ref
-            moment_center: 与ADFLOW xRef/yRef一致的绝对坐标
+            moment_center: 绝对坐标中的力矩参考点，默认四分之一弦长
             device: 计算设备
         """
         self.gamma = gamma
@@ -283,8 +288,10 @@ class ForceCoefficientsCalculator:
 
         CL_total = CLp + CLv
         CD_total = CDp + CDv
-        Cmp = Mp / (S_ref * self.chord_ref)
-        Cmv = Mv / (q_nondim * S_ref * self.chord_ref)
+        Cmp = right_hand_cmz_to_standard_cm(Mp / (S_ref * self.chord_ref))
+        Cmv = right_hand_cmz_to_standard_cm(
+            Mv / (q_nondim * S_ref * self.chord_ref)
+        )
         Cm_total = Cmp + Cmv
 
         result = {
@@ -305,9 +312,9 @@ class ForceCoefficientsCalculator:
                 'CLv': float(CLv),
                 'Cmp': float(Cmp),
                 'Cmv': float(Cmv),
-                'M': float(Mp + Mv),
-                'M_p': float(Mp),
-                'M_v': float(Mv),
+                'M': float(right_hand_cmz_to_standard_cm(Mp + Mv)),
+                'M_p': float(right_hand_cmz_to_standard_cm(Mp)),
+                'M_v': float(right_hand_cmz_to_standard_cm(Mv)),
                 'aoa_deg': float(aoa_deg),
                 'mach': float(mach),
                 'Re': float(Re)
@@ -444,7 +451,7 @@ def compute_force_coefficients(
     gamma: float = 1.4,
     chord_ref: float = 1.0,
     area_ref: Optional[float] = None,
-    moment_center: Tuple[float, float] = (0.0, 0.0),
+    moment_center: Tuple[float, float] = STANDARD_MOMENT_REFERENCE,
     compute_viscous: bool = True,
     T_inf: float = 300.0
 ) -> Dict[str, float]:
@@ -458,7 +465,7 @@ def compute_force_coefficients(
         gamma: 比热比
         chord_ref: ADFLOW chordRef
         area_ref: ADFLOW areaRef；默认二维单位展向面积
-        moment_center: ADFLOW绝对参考点(xRef, yRef)
+        moment_center: 绝对坐标中的力矩参考点，默认四分之一弦长
         compute_viscous: 是否计算粘性升力、阻力和力矩
         T_inf: 参考温度(K)，用于Sutherland粘度公式
 

@@ -14,7 +14,7 @@ from .bundle import (
     write_geometry_bundle,
 )
 from .manifest import Manifest, ManifestJob
-from .manifest import MANIFEST_SCHEMA, load_manifest_dict, write_manifest
+from .manifest import MANIFEST_SCHEMA, load_manifest_dict, merge_manifests, write_manifest
 from .legacy import (
     LEGACY_PROJECTION_REFERENCE_SCHEMA,
     LegacyProjectionReference,
@@ -46,6 +46,7 @@ __all__ = [
     "load_case_payload",
     "load_geometry_bundle",
     "load_manifest_dict",
+    "merge_manifests",
     "plan_replay_manifest",
     "read_legacy_projection_reference",
     "replay_manifest",

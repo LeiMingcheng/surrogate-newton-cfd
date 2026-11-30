@@ -12,7 +12,14 @@ from typing import Any, Dict, Iterable, Mapping, Optional
 import numpy as np
 import torch
 
-from surrogate.physics.forces import ForceCoefficientsCalculator, compute_force_components_ogrid_torch
+from surrogate.physics.forces import (
+    STANDARD_MOMENT_REFERENCE,
+    ForceCoefficientsCalculator,
+    compute_force_components_ogrid_torch,
+)
+
+
+TORCH_RECOVERY_ENDPOINT_SCHEMA = "torch_recovery_endpoint_metrics_v1"
 
 
 @dataclass
@@ -22,7 +29,7 @@ class ForceMetricsConfig:
     gamma: float = 1.4
     chord_ref: float = 1.0
     area_ref: float = 1.0
-    moment_center: tuple[float, float] = (0.0, 0.0)
+    moment_center: tuple[float, float] = STANDARD_MOMENT_REFERENCE
     compute_viscous: bool = True
     t_inf: float = 300.0
 
@@ -239,12 +246,174 @@ def compute_residual_pair_metrics(
     }
 
 
+def _batch_tensor(
+    value: torch.Tensor | np.ndarray,
+    *,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    tensor = torch.as_tensor(value, device=device, dtype=dtype)
+    return tensor.unsqueeze(0) if tensor.dim() == 3 else tensor
+
+
+def _batch_metric_tensor(
+    value: Any,
+    *,
+    batch_size: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    tensor = torch.as_tensor(value, device=device, dtype=dtype)
+    if tensor.numel() == 1:
+        return tensor.reshape(1).expand(batch_size)
+    if tensor.numel() != batch_size:
+        raise ValueError(
+            f"endpoint metric contains {tensor.numel()} values for batch size {batch_size}"
+        )
+    return tensor.reshape(batch_size)
+
+
+def compute_recovery_endpoint_metrics(
+    residual_calculator: Any,
+    states: Mapping[str, torch.Tensor | np.ndarray],
+    coords: Mapping[str, torch.Tensor | np.ndarray],
+    flow_conditions: torch.Tensor | np.ndarray,
+    *,
+    reference_state: str = "reference",
+    force_config: Optional[ForceMetricsConfig | Mapping[str, Any]] = None,
+    residual_kwargs: Optional[Mapping[str, Any]] = None,
+    dtype: torch.dtype = torch.float64,
+) -> Dict[str, Any]:
+    """Evaluate recovery endpoints with one Torch residual/force contract.
+
+    Every named state, including the CFD reference, is passed through the same
+    Torch residual and aerodynamic-force operators. Native solver residuals and
+    native force values are intentionally outside this endpoint-evaluation API.
+    """
+
+    if getattr(residual_calculator, "backend", None) != "torch":
+        raise ValueError("compute_recovery_endpoint_metrics requires a Torch residual evaluator")
+    if reference_state not in states:
+        raise ValueError(f"states must contain reference_state={reference_state!r}")
+    if "vertex" not in coords:
+        raise ValueError("coords must contain vertex coordinates")
+
+    device = torch.device(getattr(residual_calculator, "device", "cpu"))
+    state_tensors = {
+        str(name): _batch_tensor(value, device=device, dtype=dtype)
+        for name, value in states.items()
+    }
+    shapes = {name: tuple(value.shape) for name, value in state_tensors.items()}
+    if len(set(shapes.values())) != 1:
+        raise ValueError(f"all endpoint states must have the same shape, got {shapes}")
+    batch_size = next(iter(state_tensors.values())).shape[0]
+
+    coords_tensors: dict[str, torch.Tensor] = {}
+    for name, value in coords.items():
+        tensor = torch.as_tensor(value, device=device, dtype=dtype)
+        if tensor.dim() == 3:
+            tensor = tensor.unsqueeze(0).expand(batch_size, -1, -1, -1)
+        if tensor.dim() != 4 or tensor.shape[0] != batch_size:
+            raise ValueError(
+                f"coords[{name!r}] must have shape (2,H,W) or (B,2,H,W)"
+            )
+        coords_tensors[str(name)] = tensor
+
+    flow_tensor = torch.as_tensor(flow_conditions, device=device, dtype=dtype)
+    if flow_tensor.dim() == 1:
+        flow_tensor = flow_tensor.unsqueeze(0).expand(batch_size, -1)
+    if flow_tensor.dim() != 2 or flow_tensor.shape[0] != batch_size:
+        raise ValueError("flow_conditions must have shape (3,) or (B,3)")
+
+    residual_options = {
+        "return_components": True,
+        "return_spatial": False,
+        "dtype": dtype,
+        **dict(residual_kwargs or {}),
+    }
+    endpoint_records: Dict[str, Any] = {}
+    for name, field in state_tensors.items():
+        residual_score, residual_result = residual_calculator.compute_residual(
+            fields=field,
+            coords=coords_tensors,
+            flow_conditions=flow_tensor,
+            **residual_options,
+        )
+        forces = compute_force_coefficients_from_fields(
+            field,
+            coords_tensors["vertex"],
+            flow_tensor,
+            config=force_config,
+        )
+        endpoint_records[name] = {
+            "residual_score": _batch_metric_tensor(
+                residual_score,
+                batch_size=batch_size,
+                device=device,
+                dtype=dtype,
+            ),
+            "totalR": _batch_metric_tensor(
+                residual_result["totalR"],
+                batch_size=batch_size,
+                device=device,
+                dtype=dtype,
+            ),
+            "totalR0": _batch_metric_tensor(
+                residual_result["totalR0"],
+                batch_size=batch_size,
+                device=device,
+                dtype=dtype,
+            ),
+            "l2_ratio": _batch_metric_tensor(
+                residual_result["l2_ratio"],
+                batch_size=batch_size,
+                device=device,
+                dtype=dtype,
+            ),
+            "forces": {
+                key: _batch_metric_tensor(
+                    value,
+                    batch_size=batch_size,
+                    device=device,
+                    dtype=dtype,
+                )
+                for key, value in forces.items()
+                if key in {"CL", "CD", "Cm", "CLp", "CLv", "CDp", "CDv", "Cmp", "Cmv"}
+            },
+        }
+
+    reference_field = state_tensors[reference_state]
+    reference_forces = endpoint_records[reference_state]["forces"]
+    reduce_dims = tuple(range(1, reference_field.dim()))
+    for name, field in state_tensors.items():
+        record = endpoint_records[name]
+        record["field_mse_to_reference"] = torch.mean(
+            (field - reference_field) ** 2,
+            dim=reduce_dims,
+        )
+        record["force_error_to_reference"] = {
+            f"abs_delta_{key}": torch.abs(record["forces"][key] - reference_forces[key])
+            for key in ("CL", "CD", "Cm")
+        }
+
+    return {
+        "schema_version": TORCH_RECOVERY_ENDPOINT_SCHEMA,
+        "backend": "torch",
+        "dtype": str(dtype),
+        "batch_size": batch_size,
+        "reference_state": reference_state,
+        "states": endpoint_records,
+    }
+
+
 __all__ = [
     "ForceMetricsConfig",
     "ResidualMetricsConfig",
+    "TORCH_RECOVERY_ENDPOINT_SCHEMA",
     "compute_force_coefficients_from_fields",
     "compute_force_metrics",
     "compute_residual_batch_evaluation",
     "compute_residual_batch_metrics",
     "compute_residual_pair_metrics",
+    "compute_recovery_endpoint_metrics",
 ]

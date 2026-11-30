@@ -437,7 +437,10 @@ def write_case_payload(
 
     tmp = path.with_name(f".{path.name}.tmp")
     with tmp.open("wb") as handle:
-        np.savez_compressed(handle, **arrays)
+        if bool(case.solver_context.metadata.get("sparse_pretrain", False)):
+            np.savez(handle, **arrays)
+        else:
+            np.savez_compressed(handle, **arrays)
     tmp.replace(path)
 
     return PayloadRef(

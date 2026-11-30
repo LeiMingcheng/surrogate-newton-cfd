@@ -70,6 +70,13 @@ def _comm_barrier(comm: Any, event: str) -> None:
     _trace(comm, f"after_{event}_barrier")
 
 
+def _comm_allgather(comm: Any, payload: Any) -> list[Any]:
+    gather = getattr(comm, "allgather", None)
+    if not callable(gather):
+        return [payload]
+    return list(gather(payload))
+
+
 def _state_vector(solver: Any, comm: Any = None) -> np.ndarray:
     getter = getattr(solver, "getStates", None)
     if not callable(getter):
@@ -375,21 +382,49 @@ def _local_cell_indices(
             comm=comm,
         )
         return rank_partition, "rank_contiguous"
-    from_centers = _local_cell_indices_from_centers(
-        solver,
-        coords_center=case.geometry.coords_center,
-        dataset_h=dataset_h,
-        dataset_w=dataset_w,
-        local_cell_count=local_cell_count,
-        comm=comm,
+    from_centers: tuple[np.ndarray, str] | None = None
+    local_error: Exception | None = None
+    try:
+        from_centers = _local_cell_indices_from_centers(
+            solver,
+            coords_center=case.geometry.coords_center,
+            dataset_h=dataset_h,
+            dataset_w=dataset_w,
+            local_cell_count=local_cell_count,
+            comm=comm,
+        )
+    except Exception as error:
+        local_error = error
+    statuses = _comm_allgather(
+        comm,
+        {
+            "rank": _comm_rank(comm),
+            "ok": from_centers is not None and local_error is None,
+            "error_type": type(local_error).__name__ if local_error is not None else "",
+            "error_message": str(local_error) if local_error is not None else "",
+        },
     )
-    if from_centers is not None:
-        return from_centers
-    raise ContractError(
-        "Unable to map local ADflow cell centers to dataset cells. "
-        "Check coords_center and ADflow grid compatibility; use "
-        "NK_RESUME_CELL_MAPPING=rank only for diagnostics."
-    )
+    failures = [dict(status) for status in statuses if not bool(status.get("ok"))]
+    if failures:
+        details = "; ".join(
+            f"rank {int(status.get('rank', -1))}: "
+            f"{str(status.get('error_type') or 'mapping_failed')}"
+            + (
+                f" ({str(status.get('error_message'))})"
+                if str(status.get("error_message") or "")
+                else ""
+            )
+            for status in failures
+        )
+        raise ContractError(
+            "Unable to map local ADflow cell centers consistently across MPI "
+            f"ranks; failed {details}. Check coords_center and ADflow grid "
+            "compatibility; "
+            "use NK_RESUME_CELL_MAPPING=rank only for diagnostics."
+        )
+    if from_centers is None:
+        raise AssertionError("MPI mapping status succeeded without local indices")
+    return from_centers
 
 
 def _primitive_to_state_vector(
@@ -821,21 +856,20 @@ class ADflowStateAdapter:
         metadata["strategy"] = "states"
         return metadata
 
-    def extract(
+    def extract_states(
         self,
         *,
+        states: Any,
         solver: Any,
         case: ResumeCase,
-        aero_problem: Any,
         comm: Any = None,
     ) -> np.ndarray:
-        """Extract the current ADflow state as a canonical channel-first field."""
+        """Convert one rank-local ADflow state vector to a canonical field."""
 
-        del aero_problem
         comm = comm if comm is not None else _default_mpi_comm()
         reference_field = _field_array(case.prediction.field)
         _, dataset_h, dataset_w = reference_field.shape
-        states = _state_vector(solver, comm)
+        states = np.asarray(states, dtype=np.float64).reshape(-1)
         if _comm_size(comm) > 1 and states.size % (dataset_h * dataset_w) != 0:
             n_vars = _infer_n_vars_distributed(states.size, dataset_h, dataset_w, comm)
             local_cell_count = states.size // int(n_vars)
@@ -881,4 +915,23 @@ class ADflowStateAdapter:
             n_vars=n_vars,
             gamma=self.gamma,
             flatten_order=self.flatten_order,
+        )
+
+    def extract(
+        self,
+        *,
+        solver: Any,
+        case: ResumeCase,
+        aero_problem: Any,
+        comm: Any = None,
+    ) -> np.ndarray:
+        """Extract the current ADflow state as a canonical channel-first field."""
+
+        del aero_problem
+        comm = comm if comm is not None else _default_mpi_comm()
+        return self.extract_states(
+            states=_state_vector(solver, comm),
+            solver=solver,
+            case=case,
+            comm=comm,
         )

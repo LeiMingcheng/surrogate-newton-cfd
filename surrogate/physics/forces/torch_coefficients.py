@@ -3,7 +3,8 @@ Torch-differentiable force coefficient computation on O-grid.
 
 Provides:
 - compute_cdp_torch: Single-sample CDp (legacy, for adjoint diagnostics)
-- compute_force_components_ogrid_torch: Batched ADFLOW-aligned total/components
+- compute_force_components_ogrid_torch: Batched ADFLOW-aligned integration with
+  quarter-chord, nose-up-positive Cm
 - compute_force_coefficients_ogrid_torch: Batch CL/CD/Cm with full autograd support
   Used by Newton AoA solver for dCL/dAoA gradient computation.
 
@@ -13,6 +14,10 @@ Mirrors the logic in force_coefficients.py but uses pure torch operations.
 import math
 import torch
 
+from surrogate.physics.forces.conventions import (
+    STANDARD_MOMENT_REFERENCE,
+    right_hand_cmz_to_standard_cm,
+)
 from surrogate.physics.pde.surface_forces import (
     compute_viscous_wall_force_adflow_like_torch,
     prepare_surface_force_geometry,
@@ -72,6 +77,125 @@ def extract_wall_cp_ogrid_torch(
     if single_sample:
         return cp_wall[0], arc_weights[0]
     return cp_wall, arc_weights
+
+
+def extract_wall_cf_ogrid_torch(
+    fields: torch.Tensor,
+    coords_vertex: torch.Tensor,
+    flow_conditions: torch.Tensor,
+    gamma: float = 1.4,
+    prepared_geometry=None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Extract signed wall skin-friction coefficients from O/C-grid states.
+
+    The local tangent points from leading edge to trailing edge on each surface.
+    Negative values therefore indicate reversed wall shear in that surface-wise
+    direction. The returned mask excludes C-grid wake-cut segments.
+
+    Args:
+        fields: Physical primitive fields with shape ``(C,H,W)`` or
+            ``(B,C,H,W)``.
+        coords_vertex: Vertex coordinates with shape ``(2,H+1,W+1)`` or
+            ``(B,2,H+1,W+1)``.
+        flow_conditions: ``[Ma, AoA_deg, Re]`` with shape ``(3,)`` or
+            ``(B,3)``.
+        gamma: Ratio of specific heats.
+        prepared_geometry: Optional output of
+            :func:`prepare_surface_force_geometry`.
+
+    Returns:
+        ``(cf_wall, surface_mask)`` with shape ``(W,)`` for one state or
+        ``(B,W)`` for a batch.
+    """
+    single_sample = fields.dim() == 3
+    fields_batch = fields.unsqueeze(0) if single_sample else fields
+    if fields_batch.dim() != 4:
+        raise ValueError(
+            "fields must have shape (C,H,W) or (B,C,H,W), "
+            f"got {tuple(fields.shape)}"
+        )
+
+    batch_size = fields_batch.shape[0]
+    flow_batch = (
+        flow_conditions.unsqueeze(0)
+        if flow_conditions.dim() == 1
+        else flow_conditions
+    )
+    if flow_batch.shape[0] == 1 and batch_size > 1:
+        flow_batch = flow_batch.expand(batch_size, -1)
+    if flow_batch.shape[0] != batch_size:
+        raise ValueError("flow_conditions batch dimension must match fields")
+
+    coords_for_geometry = coords_vertex
+    if coords_vertex.dim() == 3:
+        coords_batch = coords_vertex.unsqueeze(0).expand(batch_size, -1, -1, -1)
+    elif coords_vertex.dim() == 4 and coords_vertex.shape[0] == batch_size:
+        coords_batch = coords_vertex
+    else:
+        raise ValueError(
+            "coords_vertex must have shape (2,H+1,W+1) or (B,2,H+1,W+1)"
+        )
+
+    device = fields_batch.device
+    dtype = fields_batch.dtype
+    coords_batch = coords_batch.to(device=device, dtype=dtype)
+    flow_batch = flow_batch.to(device=device, dtype=dtype)
+
+    x_wall_v = coords_batch[:, 0, 0, :]
+    y_wall_v = coords_batch[:, 1, 0, :]
+    dx = x_wall_v[:, 1:] - x_wall_v[:, :-1]
+    dy = y_wall_v[:, 1:] - y_wall_v[:, :-1]
+    ds = torch.sqrt(dx**2 + dy**2)
+    x_wall_c = 0.5 * (x_wall_v[:, :-1] + x_wall_v[:, 1:])
+    leading_edge_index = torch.argmin(x_wall_c, dim=1)
+    segment_index = torch.arange(ds.shape[1], device=device).unsqueeze(0)
+    tangent_sign = torch.where(
+        segment_index <= leading_edge_index[:, None],
+        -torch.ones_like(ds),
+        torch.ones_like(ds),
+    )
+    tangent_x = tangent_sign * dx / (ds + 1.0e-30)
+    tangent_y = tangent_sign * dy / (ds + 1.0e-30)
+
+    with torch.no_grad():
+        surface_mask = _wall_segment_mask_torch(
+            x_wall_v,
+            y_wall_v,
+            dtype=dtype,
+        )
+
+    if prepared_geometry is None:
+        geometry_coords = coords_for_geometry
+        if geometry_coords.dim() == 3:
+            geometry_coords = geometry_coords.unsqueeze(0).expand(
+                batch_size, -1, -1, -1
+            )
+        prepared_geometry = prepare_surface_force_geometry(
+            geometry_coords,
+            periodic_xi=True,
+            device=device,
+            dtype=torch.float64,
+        )
+
+    viscous_force = compute_viscous_wall_force_adflow_like_torch(
+        fields=fields_batch,
+        flow_conditions=flow_batch,
+        prepared_geometry=prepared_geometry,
+        gamma=gamma,
+        seg_mask=surface_mask.to(dtype=torch.float64),
+        return_details=True,
+    )
+    wall_vx = viscous_force["wall_vx"].to(dtype=dtype)
+    wall_vy = viscous_force["wall_vy"].to(dtype=dtype)
+    dynamic_pressure = 0.5 * gamma * flow_batch[:, 0] ** 2
+    cf_wall = (
+        wall_vx * tangent_x + wall_vy * tangent_y
+    ) / (dynamic_pressure[:, None] * ds + 1.0e-30)
+    cf_wall = cf_wall * surface_mask
+
+    if single_sample:
+        return cf_wall[0], surface_mask[0]
+    return cf_wall, surface_mask
 
 
 def compute_cdp_torch(
@@ -228,13 +352,13 @@ def compute_force_components_ogrid_torch(
     gamma: float = 1.4,
     chord_ref: float = 1.0,
     area_ref=None,
-    moment_center: tuple = (0.0, 0.0),
+    moment_center: tuple = STANDARD_MOMENT_REFERENCE,
     compute_viscous: bool = True,
     T_inf: float = 300.0,
     prepared_geometry=None,
 ) -> dict[str, torch.Tensor]:
     """
-    Compute ADFLOW-aligned force components for an O-grid batch.
+    Compute force components with quarter-chord, nose-up-positive ``Cm``.
 
     Pressure integration and the ADFLOW-like viscous wall-traction path are
     fully batched on the input device. Reuse ``prepared_geometry`` for repeated
@@ -248,8 +372,8 @@ def compute_force_components_ogrid_torch(
         chord_ref: ADFLOW ``chordRef``; scalar or one value per sample.
         area_ref: ADFLOW ``areaRef``; defaults to ``chord_ref`` for a 2D
             unit-span section.
-        moment_center: ADFLOW ``(xRef, yRef)`` in absolute mesh coordinates,
-            either shape ``(2,)`` or ``(B, 2)``.
+        moment_center: Absolute mesh coordinates for the moment reference,
+            either shape ``(2,)`` or ``(B, 2)``; defaults to quarter chord.
         compute_viscous: Whether to compute viscous lift, drag, and moment.
         T_inf: Reference temperature (K) for Sutherland viscosity.
         prepared_geometry: Optional output of ``prepare_surface_force_geometry``.
@@ -359,16 +483,16 @@ def compute_force_components_ogrid_torch(
     CDp = (Fx_p * cos_a + Fy_p * sin_a) / area
     pressure_face_x = -Cp * nx * ds * seg_mask
     pressure_face_y = -Cp * ny * ds * seg_mask
-    Mp = torch.sum(
+    Mp_right_hand = torch.sum(
         (x_wall_c - x_ref[:, None]) * pressure_face_y
         - (y_wall_c - y_ref[:, None]) * pressure_face_x,
         dim=1,
     )
-    Cmp = Mp / (area * chord)
+    Cmp = right_hand_cmz_to_standard_cm(Mp_right_hand / (area * chord))
 
     Fx_v = torch.zeros(B, device=device, dtype=dtype)
     Fy_v = torch.zeros(B, device=device, dtype=dtype)
-    Mv = torch.zeros(B, device=device, dtype=dtype)
+    Mv_right_hand = torch.zeros(B, device=device, dtype=dtype)
     if compute_viscous:
         if prepared_geometry is None:
             geometry_coords = coords_for_geometry
@@ -392,7 +516,7 @@ def compute_force_components_ogrid_torch(
         Fy_v = viscous_force["Fy_v"].to(dtype=dtype)
         wall_vx = viscous_force["wall_vx"].to(dtype=dtype)
         wall_vy = viscous_force["wall_vy"].to(dtype=dtype)
-        Mv = torch.sum(
+        Mv_right_hand = torch.sum(
             (
                 (x_wall_c - x_ref[:, None]) * wall_vy
                 - (y_wall_c - y_ref[:, None]) * wall_vx
@@ -404,7 +528,9 @@ def compute_force_components_ogrid_torch(
     viscous_scale = q_nondim * area + 1.0e-12
     CLv = (Fy_v * cos_a - Fx_v * sin_a) / viscous_scale
     CDv = (Fx_v * cos_a + Fy_v * sin_a) / viscous_scale
-    Cmv = Mv / (q_nondim * area * chord + 1.0e-12)
+    Cmv = right_hand_cmz_to_standard_cm(
+        Mv_right_hand / (q_nondim * area * chord + 1.0e-12)
+    )
 
     result = {
         "CL": CLp + CLv,
@@ -420,8 +546,8 @@ def compute_force_components_ogrid_torch(
         "Fy_p": Fy_p,
         "Fx_v": Fx_v,
         "Fy_v": Fy_v,
-        "M_p": Mp,
-        "M_v": Mv,
+        "M_p": right_hand_cmz_to_standard_cm(Mp_right_hand),
+        "M_v": right_hand_cmz_to_standard_cm(Mv_right_hand),
     }
     if single_sample:
         return {name: value.squeeze(0) for name, value in result.items()}
@@ -435,12 +561,12 @@ def compute_force_coefficients_ogrid_torch(
     gamma: float = 1.4,
     chord_ref: float = 1.0,
     area_ref=None,
-    moment_center: tuple = (0.0, 0.0),
+    moment_center: tuple = STANDARD_MOMENT_REFERENCE,
     compute_viscous: bool = True,
     T_inf: float = 300.0,
     prepared_geometry=None,
 ) -> tuple:
-    """Compatibility tuple API returning ADFLOW-aligned total ``(CL, CD, Cm)``."""
+    """Compatibility tuple API returning standard total ``(CL, CD, Cm)``."""
     result = compute_force_components_ogrid_torch(
         fields=fields,
         coords_vertex=coords_vertex,

@@ -7,6 +7,13 @@ historical runtime packages; un-migrated behavior should raise NotMigratedError.
 from __future__ import annotations
 
 from .exceptions import ContractError, LegacyBoundaryError, NKResumeError, NotMigratedError
+from .fallback import (
+    RECOVERY_FALLBACK_SCHEMA,
+    RecoveryDecision,
+    RecoveryFallbackPolicy,
+    recovery_decision,
+    select_recovery_state,
+)
 from .cases import build_direct_case, build_fsb_case, build_resume_case, validate_case
 from .geometry import (
     CGNS_REF_SCHEMA,
@@ -139,11 +146,14 @@ __all__ = [
     "ProjectionStageResult",
     "REPLAY_JOB_SCHEMA",
     "REPLAY_PLAN_SCHEMA",
+    "RECOVERY_FALLBACK_SCHEMA",
     "RESIDUAL_METRICS_SCHEMA",
     "ReplayJobRequest",
     "ReplayPlan",
     "ReplayService",
     "ResidentWarmPoolController",
+    "RecoveryDecision",
+    "RecoveryFallbackPolicy",
     "ResumeCase",
     "ResumeMode",
     "ResumePlan",
@@ -175,6 +185,7 @@ __all__ = [
     "project_manifest_pools",
     "project_manifest_warm_pools",
     "read_legacy_projection_reference",
+    "recovery_decision",
     "replay_manifest",
     "resume_case_from_payload",
     "resume_plan_from_dict",
@@ -183,6 +194,7 @@ __all__ = [
     "resolve_cgns_ref",
     "resolve_wall_distance",
     "run_manifest",
+    "select_recovery_state",
     "solver_options_for_plan",
     "solver_options_for_stage",
     "trajectory_summary",

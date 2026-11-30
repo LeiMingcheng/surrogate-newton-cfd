@@ -10,6 +10,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from ..exceptions import ContractError
+from .moment import STANDARD_MOMENT_REFERENCE, right_hand_cmz_to_standard_cm
 
 
 FORCE_METRICS_SCHEMA = "force_metrics_v1"
@@ -25,7 +26,7 @@ _FORCE_ALIASES = {
     "drag_coefficient": "cd",
     "cm": "cm",
     "c_m": "cm",
-    "cmz": "cm",
+    "cmz": "cmz",
     "moment": "cm",
     "moment_coefficient": "cm",
 }
@@ -161,13 +162,14 @@ def compute_field_force_coefficients(
     gamma: float = 1.4,
     chord_ref: float = 1.0,
     area_ref: float | None = None,
-    moment_center: tuple[float, float] = (0.0, 0.0),
+    moment_center: tuple[float, float] = STANDARD_MOMENT_REFERENCE,
     viscous_force: Mapping[str, Any] | None = None,
 ) -> dict[str, float]:
-    """Compute field-based 2D force coefficients without solver internals.
+    """Compute standard 2D force coefficients without solver internals.
 
     The built-in path performs the same wall pressure integration used by the
-    project force post-processing stack.  A caller may supply already-computed
+    project force post-processing stack. ``Cm`` is quarter-chord and
+    nose-up-positive. A caller may supply already-computed
     viscous body-force components through ``viscous_force``; this keeps
     ``NK_resume`` independent from model-side PDE/runtime packages.
     """
@@ -247,8 +249,13 @@ def compute_field_force_coefficients(
             viscous_force.get("M_v", viscous_force.get("m_v", 0.0)),
             name="viscous moment",
         )
-    cmp = pressure_moment / (s_ref * float(chord_ref))
-    cmv = viscous_moment / (q_nondim * s_ref * float(chord_ref) + 1.0e-12)
+    cmp = right_hand_cmz_to_standard_cm(
+        pressure_moment / (s_ref * float(chord_ref))
+    )
+    cmv = right_hand_cmz_to_standard_cm(
+        viscous_moment
+        / (q_nondim * s_ref * float(chord_ref) + 1.0e-12)
+    )
     cm = cmp + cmv
     return normalize_force_coefficients(
         {

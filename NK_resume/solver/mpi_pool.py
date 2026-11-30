@@ -11,7 +11,7 @@ from typing import Any
 
 from ..exceptions import ContractError
 from ..payload import load_manifest_dict, resume_case_from_payload
-from ..plans import resume_plan_from_dict
+from ..plans import plan_with_runtime_work_override, resume_plan_from_dict
 from .adflow import ADflowBackend
 from .backend import ProjectionRequest, ProjectionResult, SolverBackend
 from .service import ReplayService
@@ -183,10 +183,15 @@ def project_manifest_pools(
     result_paths_by_index: dict[int, str] = {}
     for job_index, job in selected:
         case = resume_case_from_payload(job.payload_path)
+        job_plan = plan_with_runtime_work_override(
+            plan,
+            state_name=job.state_name,
+            job_metadata=job.metadata,
+        )
         result: ProjectionResult = solver_backend.project(
             ProjectionRequest(
                 case=case,
-                plan=plan,
+                plan=job_plan,
                 output_dir=job.output_dir,
                 metadata={
                     "manifest_path": manifest_path,

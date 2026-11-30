@@ -18,26 +18,12 @@ release.
 
 ## ADflow
 
-The ADflow release state is exactly commit
-`4ad0091910d1d885f1f5ddcf41b96b5950fa16c9`, tagged
-`surrogate-newton-2608.04400` and based on upstream commit `03da3b97`. Its
-changes fall into two groups.
-
-Numerical-runtime changes:
-
-- expose reinitialization hooks through f2py;
-- rebuild dependent variables and halos after external state injection; and
-- rebuild restart-derived state after `_setInfo()` restoration.
-
-Build-compatibility changes:
-
-- import PETSc and MPI symbols locally in stricter Fortran compilation units;
-- remove broad PETSc symbol exposure from the constants module; and
-- make the bundled METIS header paths explicit.
-
-The second group is known to depend on local compiler, MPI, PETSc, and METIS
-versions. Treat it as a documented reference patch, not a promise that every
-toolchain needs the identical edits. The debug ADflow tree is excluded.
+Build ADflow from commit 4ad0091910d1d885f1f5ddcf41b96b5950fa16c9,
+tagged surrogate-newton-2608.04400. The build script applies the
+[staged recovery patch](../deployment/container/config/adflow-recovery.patch)
+before compilation. The resulting Python and Fortran interfaces provide
+state injection, restart restoration and the ANK progress gate used by the
+airfoil re-prediction workflow.
 
 ## Runtime discovery
 
@@ -72,7 +58,7 @@ Fortran/MPICH config templates, builds the locked CGNS source, then compiles
 the cgnsutilities, pyHyp, and ADflow extensions against one environment prefix.
 `verify_solver_stack.sh` checks all four commits, dynamic library resolution,
 cgnsutilities import provenance, the MPICH launcher, a two-rank
-mpi4py process, and the three modified solver hooks. Build logs remain beside
+mpi4py process, and the compiled state-injection and progress-gate interfaces. Build logs remain beside
 the chosen solver-stack workspace.
 
 The compatibility script `install_solver_stack.sh` is fetch-only. New

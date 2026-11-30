@@ -5,16 +5,21 @@ There are two separate layers:
 - `ResumePlan.kind` describes the surrogate/NK interaction form
   (`finalonly` or `alternating`).
 - `NKWorkPlan` describes how one solver correction stage runs internally
-  and exposes the terminal `ank_nk` and `repeated_nk` modes.
+  (`fixed` or `adaptive`).
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import dataclass, field, replace
 from enum import Enum
+import math
 from typing import Any, Iterable
 
 from .exceptions import ContractError
+
+
+RUNTIME_WORK_OVERRIDE_SCHEMA = "runtime_work_override_v1"
 
 
 class PlanKind(str, Enum):
@@ -177,7 +182,7 @@ class NKWorkPlan:
         threshold: float = 1.0e-8,
         name: str = "repeated_nk",
     ) -> "NKWorkPlan":
-        """Run the repeated Direct-NK controller explicitly."""
+        """Run the legacy repeated Direct-NK controller explicitly."""
 
         cycle_tuple = _positive_int_tuple(cumulative_calls, name="cumulative_calls")
         return cls(
@@ -317,6 +322,54 @@ class ResumePlan:
             "stages": [stage.to_dict() for stage in self.stages],
             "metadata": dict(self.metadata),
         }
+
+
+def plan_with_runtime_work_override(
+    plan: ResumePlan,
+    *,
+    state_name: str,
+    job_metadata: Mapping[str, Any],
+) -> ResumePlan:
+    """Apply one explicit per-job solver time limit from manifest metadata."""
+
+    payload = job_metadata.get("runtime_work_override")
+    if payload is None:
+        return plan
+    if not isinstance(payload, Mapping):
+        raise ContractError("runtime_work_override must be an object")
+    if str(payload.get("schema_version") or "") != RUNTIME_WORK_OVERRIDE_SCHEMA:
+        raise ContractError(
+            "runtime_work_override.schema_version must be "
+            f"{RUNTIME_WORK_OVERRIDE_SCHEMA!r}"
+        )
+    requested_state = str(state_name).strip().lower()
+    override_state = str(payload.get("stage_name") or "").strip().lower()
+    if override_state != requested_state:
+        raise ContractError(
+            "runtime_work_override.stage_name does not match the manifest job: "
+            f"{override_state!r} != {requested_state!r}"
+        )
+    time_limit_s = float(payload.get("time_limit_s"))
+    if not math.isfinite(time_limit_s) or time_limit_s <= 0.0:
+        raise ContractError(
+            "runtime_work_override.time_limit_s must be finite and positive"
+        )
+
+    found = False
+    stages: list[StagePlan] = []
+    for stage in plan.stages:
+        if stage.name == requested_state:
+            stages.append(
+                replace(stage, work=replace(stage.work, time_limit_s=time_limit_s))
+            )
+            found = True
+        else:
+            stages.append(stage)
+    if not found:
+        raise ContractError(
+            f"runtime_work_override targets unknown plan stage {requested_state!r}"
+        )
+    return replace(plan, stages=tuple(stages))
 
 
 def finalonly_plan(

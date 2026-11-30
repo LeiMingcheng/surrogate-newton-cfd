@@ -1,0 +1,966 @@
+diff --git a/adflow/pyADflow.py b/adflow/pyADflow.py
+index 8cbdfc99..5b8a0934 100644
+--- a/adflow/pyADflow.py
++++ b/adflow/pyADflow.py
+@@ -1273,6 +1273,7 @@ class ADFLOW(AeroSolver):
+ 
+         # Solve the equations in appropriate mode
+         mode = self.getOption("equationMode").lower()
++        self._validateSurrogateNewtonOptions(mode)
+         if mode in ["steady", "time spectral"]:
+             # In steady mode, the wall temperature has to be set after the solver
+             # switches to current AP, otherwise the data will be overwritten.
+@@ -1300,6 +1301,9 @@ class ADFLOW(AeroSolver):
+         else:
+             raise Error("Mode {0} not supported".format(mode))
+ 
++        if self.getOption("useInexactNKFixedLift"):
++            self.curAP.alpha = float(numpy.real(self.adflow.inputphysics.alpha)) * 180.0 / numpy.pi
++
+         # Save the states into the aeroProblem
+         self.curAP.adflowData.stateInfo = self._getInfo()
+ 
+@@ -1348,6 +1352,33 @@ class ADFLOW(AeroSolver):
+             print("| %-30s: %10.3f sec" % ("Total Call Time", stabilityParameterTime - startCallTime))
+             print("+--------------------------------------------------+")
+ 
++    def _validateSurrogateNewtonOptions(self, mode):
++        """Validate option combinations used by the surrogate-Newton hooks."""
++
++        useFixedLift = self.getOption("useInexactNKFixedLift")
++        captureTrajectory = self.getOption("fixedLiftCaptureTrajectory")
++        if useFixedLift:
++            if mode != "steady":
++                raise Error("The inexact-NK fixed-lift solver is available only for steady simulations.")
++            if self.dtype != "d":
++                raise Error("The inexact-NK fixed-lift solver is not available in complex mode.")
++        if captureTrajectory:
++            if not useFixedLift or not self.getOption("fixedLiftSurrogateMode"):
++                raise Error(
++                    "fixedLiftCaptureTrajectory requires useInexactNKFixedLift=True "
++                    "and fixedLiftSurrogateMode=True."
++                )
++            if self.getOption("fixedLiftMaxUpdates") < 1:
++                raise Error("fixedLiftCaptureTrajectory requires fixedLiftMaxUpdates >= 1.")
++            monitored = {str(name).lower() for name in self.getOption("monitorVariables")}
++            missing = sorted({"cl", "cd", "cmz"} - monitored)
++            if missing:
++                raise Error(
++                    "fixedLiftCaptureTrajectory requires monitorVariables to include "
++                    + ", ".join(missing)
++                    + "."
++                )
++
+     def _solverunsteady(self, surfaceMeshCallback=None, volumeMeshCallback=None):
+         """
+         This routine is intended for time accurate simulation, including
+@@ -5178,6 +5209,40 @@ class ADFLOW(AeroSolver):
+ 
+         return self.adflow.nksolver.getstates(self.getStateSize())
+ 
++    def getFixedLiftTrajectory(self):
++        """Return rank-local states captured before fixed-lift alpha updates."""
++
++        sampleCount = int(self.adflow.nksolver.getembeddedcltrajectorycount())
++        samples = []
++        for sampleIndex in range(1, sampleCount + 1):
++            (
++                states,
++                alpha,
++                cl,
++                cd,
++                cmz,
++                residual,
++                referenceResidual,
++                converged,
++            ) = self.adflow.nksolver.getembeddedcltrajectorysample(
++                sampleIndex, self.getStateSize()
++            )
++            samples.append(
++                {
++                    "sample_index": sampleIndex - 1,
++                    "reason": "alpha_update",
++                    "states": numpy.asarray(states, dtype=self.dtype),
++                    "alpha": float(numpy.real(alpha)),
++                    "cl": float(numpy.real(cl)),
++                    "cd": float(numpy.real(cd)),
++                    "cmz": float(numpy.real(cmz)),
++                    "residual_totalr": float(numpy.real(residual)),
++                    "reference_totalr0": float(numpy.real(referenceResidual)),
++                    "converged": bool(converged),
++                }
++            )
++        return tuple(samples)
++
+     def setStates(self, states):
+         """Set the states on this processor. Used in aerostructural analysis
+         and for switching aeroproblems
+@@ -5500,7 +5565,9 @@ class ADFLOW(AeroSolver):
+                             # Allocate only one slot since we have
+                             # only one filename
+                             self.adflow.initializeflow.allocrestartfiles(1)
+-                            self.adflow.initializeflow.setrestartfiles(value, 1)
++                            self.adflow.initializeflow.setrestartfiles(
++                                self._expandString(value), 1
++                            )
+                         else:
+                             # Empty string. Raise error
+                             raise Error(
+@@ -5518,7 +5585,9 @@ class ADFLOW(AeroSolver):
+                                 # Populate the array
+                                 for i, val in enumerate(value):
+                                     # The +1 is to match fortran indexing
+-                                    self.adflow.initializeflow.setrestartfiles(val, i + 1)
++                                    self.adflow.initializeflow.setrestartfiles(
++                                        self._expandString(val), i + 1
++                                    )
+                             else:
+                                 raise Error(
+                                     "Datatype for Option %-35s was not "
+@@ -5622,8 +5691,7 @@ class ADFLOW(AeroSolver):
+ 
+         # If the value is a string, pads additional spaces
+         if isinstance(value, str):
+-            spacesToAdd = self.adflow.constants.maxstringlen - len(value)
+-            value = "".join([value, " " * spacesToAdd])
++            value = self._expandString(value)
+ 
+         # Set in the correct module
+         setattr(module, variable, value)
+@@ -5704,6 +5772,23 @@ class ADFLOW(AeroSolver):
+             "infChangeCorrection": [bool, True],
+             "infChangeCorrectionTol": [float, 1e-12],
+             "infChangeCorrectionType": [str, ["offset", "rotate"]],
++            "useInexactNKFixedLift": [bool, False],
++            "fixedLiftSurrogateMode": [bool, False],
++            "fixedLiftCaptureTrajectory": [bool, False],
++            "fixedLiftTargetCL": [float, 0.0],
++            "fixedLiftCLTol": [float, 1e-3],
++            "fixedLiftIntermediateNKTol": [float, 1e-6],
++            "fixedLiftInitialSlope": [float, 0.1],
++            "fixedLiftRelaxation": [float, 1.0],
++            "fixedLiftMaxDeltaAlpha": [float, 0.2],
++            "fixedLiftMinAlpha": [float, -10.0],
++            "fixedLiftMaxAlpha": [float, 20.0],
++            "fixedLiftEarlyUpdateThreshold": [float, 1.0e-2],
++            "fixedLiftMaxUpdates": [int, 6],
++            "fixedLiftLargeCorrectionThreshold": [float, 0.05],
++            "fixedLiftSmallCorrectionRelaxation": [float, 0.8],
++            "fixedLiftPostUpdateNKSwitchTol": [float, 1.0e-5],
++            "fixedLiftMaxSlope": [float, 1.0],
+             "cavitationNumber": [float, 1.4],
+             "cpMinRho": [float, 100.0],
+             # Common Parameters
+@@ -5725,6 +5810,14 @@ class ADFLOW(AeroSolver):
+             "dissContMagnitude": [float, 1.0],
+             "dissContMidpoint": [float, 3.0],
+             "dissContSharpness": [float, 3.0],
++            "useProgressGate": [bool, False],
++            "progressGateMinANKUpdates": [int, 5],
++            "progressGateMaxStartRatio": [float, 0.30],
++            "progressGateConfirmationANKUpdates": [int, 0],
++            "progressGateConfirmationMaxStartRatio": [float, 0.30],
++            "progressGateMaxStepRatio": [float, 1.25],
++            "progressGateMaxBestRatio": [float, 1.25],
++            "progressGateReboundOverrideStartRatio": [float, 0.01],
+             # Overset Parameters
+             "nearWallDist": [float, 0.1],
+             "backgroundVolScale": [float, 1.0],
+@@ -6104,6 +6197,23 @@ class ADFLOW(AeroSolver):
+             "restrictionrelaxation": ["iter", "fcoll"],
+             "forcesastractions": ["physics", "forcesastractions"],
+             "lowspeedpreconditioner": ["discr", "lowspeedpreconditioner"],
++            "useinexactnkfixedlift": ["physics", "useembeddedclcontroller"],
++            "fixedliftsurrogatemode": ["physics", "embeddedclsurrogatemode"],
++            "fixedliftcapturetrajectory": ["physics", "embeddedclcapturetrajectory"],
++            "fixedlifttargetcl": ["physics", "embeddedcltarget"],
++            "fixedliftcltol": ["physics", "embeddedcltolerance"],
++            "fixedliftintermediatenktol": ["physics", "embeddedclactivationtol"],
++            "fixedliftinitialslope": ["physics", "embeddedclinitialslope"],
++            "fixedliftrelaxation": ["physics", "embeddedclrelaxation"],
++            "fixedliftmaxdeltaalpha": ["physics", "embeddedclmaxdeltaalpha"],
++            "fixedliftminalpha": ["physics", "embeddedclminalpha"],
++            "fixedliftmaxalpha": ["physics", "embeddedclmaxalpha"],
++            "fixedliftearlyupdatethreshold": ["physics", "embeddedclearlyupdatethreshold"],
++            "fixedliftmaxupdates": ["physics", "embeddedclmaxupdates"],
++            "fixedliftlargecorrectionthreshold": ["physics", "embeddedcllargecorrectionthreshold"],
++            "fixedliftsmallcorrectionrelaxation": ["physics", "embeddedclsmallcorrectionrelaxation"],
++            "fixedliftpostupdatenkswitchtol": ["physics", "embeddedclpostupdatenkswitchtol"],
++            "fixedliftmaxslope": ["physics", "embeddedclmaxslope"],
+             "cavitationnumber": ["physics", "cavitationnumber"],
+             "cpminrho": ["physics", "cpmin_rho"],
+             # Common Parameters
+@@ -6130,6 +6240,23 @@ class ADFLOW(AeroSolver):
+             "disscontmagnitude": ["iter", "disscontmagnitude"],
+             "disscontmidpoint": ["iter", "disscontmidpoint"],
+             "disscontsharpness": ["iter", "disscontsharpness"],
++            "useprogressgate": ["iter", "useprogressgate"],
++            "progressgateminankupdates": ["iter", "progressgateminankupdates"],
++            "progressgatemaxstartratio": ["iter", "progressgatemaxstartratio"],
++            "progressgateconfirmationankupdates": [
++                "iter",
++                "progressgateconfirmationankupdates",
++            ],
++            "progressgateconfirmationmaxstartratio": [
++                "iter",
++                "progressgateconfirmationmaxstartratio",
++            ],
++            "progressgatemaxstepratio": ["iter", "progressgatemaxstepratio"],
++            "progressgatemaxbestratio": ["iter", "progressgatemaxbestratio"],
++            "progressgatereboundoverridestartratio": [
++                "iter",
++                "progressgatereboundoverridestartratio",
++            ],
+             # Overset Parameters
+             "nearwalldist": ["overset", "nearwalldist"],
+             "backgroundvolscale": ["overset", "backgroundvolscale"],
+@@ -6673,7 +6800,14 @@ class ADFLOW(AeroSolver):
+         """Expand a supplied string 's' to be of the constants.maxstring
+         length so we can set them in fortran
+         """
+-        return s + " " * (256 - len(s))
++        s = os.fspath(s)
++        maxStringLen = int(self.adflow.constants.maxstringlen)
++        if len(s) > maxStringLen:
++            raise Error(
++                f"String passed to ADflow's Fortran layer has {len(s)} characters, "
++                f"which exceeds maxStringLen={maxStringLen}: {s}"
++            )
++        return s.ljust(maxStringLen)
+ 
+     def _createFortranStringArray(self, strList):
+         """Setting arrays of strings in Fortran can be kinda nasty. This
+diff --git a/src/NKSolver/NKSolvers.F90 b/src/NKSolver/NKSolvers.F90
+index 52955aaa..b9cda7ed 100644
+--- a/src/NKSolver/NKSolvers.F90
++++ b/src/NKSolver/NKSolvers.F90
+@@ -55,6 +55,8 @@ module NKSolver
+ 
+     ! Misc variables
+     logical :: NK_solverSetup = .False.
++    logical :: NK_rebased = .False.
++    logical :: NK_forceJacobianRefresh = .False.
+     integer(kind=intType) :: NK_iter
+ 
+     ! Eisenstat-Walker Parameters
+@@ -77,6 +79,19 @@ module NKSolver
+     integer(kind=intType) :: iter_k
+     integer(kind=intType) :: iter_m
+ 
++    ! Rank-local fixed-lift states captured immediately before an embedded
++    ! controller alpha update. The terminal state remains available through
++    ! the ordinary getStates interface after solveState returns.
++    integer(kind=intType) :: embeddedCLTrajectoryCount = 0
++    real(kind=realType), dimension(:, :), allocatable :: embeddedCLTrajectoryStates
++    real(kind=realType), dimension(:), allocatable :: embeddedCLTrajectoryAlpha
++    real(kind=realType), dimension(:), allocatable :: embeddedCLTrajectoryCL
++    real(kind=realType), dimension(:), allocatable :: embeddedCLTrajectoryCD
++    real(kind=realType), dimension(:), allocatable :: embeddedCLTrajectoryCMZ
++    real(kind=realType), dimension(:), allocatable :: embeddedCLTrajectoryResidual
++    real(kind=realType), dimension(:), allocatable :: embeddedCLTrajectoryReferenceResidual
++    logical, dimension(:), allocatable :: embeddedCLTrajectoryConverged
++
+     ! Parameter for external preconditioner
+     integer(kind=intType) :: applyPCSubSpaceSize
+ 
+@@ -557,10 +572,11 @@ contains
+         call EChk(ierr, __FILE__, __LINE__)
+ 
+         ! Determine if if we need to form the Preconditioner
+-        if (mod(NK_iter, NK_jacobianLag) == 0) then
++        if (NK_forceJacobianRefresh .or. mod(NK_iter, NK_jacobianLag) == 0) then
+             NK_CFL = NK_CFL0 * (totalR0 / norm)**1.5
+             iterType = "     *NK"
+             call FormJacobianNK()
++            NK_forceJacobianRefresh = .False.
+         else
+ 
+             call MatAssemblyBegin(dRdw, MAT_FINAL_ASSEMBLY, ierr)
+@@ -570,11 +586,12 @@ contains
+             iterType = "      NK"
+         end if
+ 
+-        if (NK_iter == 0 .or. .not. NK_useEW) then
++        if (NK_iter == 0 .or. NK_rebased .or. .not. NK_useEW) then
+             rtol = NK_rtolInit
+         else
+             call getEWTol(norm, oldNorm, rtolLast, rtol)
+         end if
++        NK_rebased = .False.
+ 
+         ! Save the old rtol and norm for the next iteration
+         oldNorm = norm
+@@ -1103,6 +1120,29 @@ contains
+ 
+     end subroutine computeResidualNK
+ 
++    subroutine rebaseNKSolverAfterParameterChange(forceJacobianRefresh)
++        ! Re-anchor an already-allocated exact NK solver to the corrected
++        ! native flow state. This preserves the PETSc objects and the current
++        ! preconditioner, while resetting residual and line-search histories.
++
++        use constants
++        use iteration, only: approxTotalIts, totalR
++        implicit none
++
++        logical, intent(in) :: forceJacobianRefresh
++        real(kind=alwaysRealType) :: flowRes, turbRes
++
++        call setWVec(wVec)
++        call computeResidualNK(useUpdateIntermed=.False.)
++        call setRVec(rVec, flowRes, turbRes, totalR)
++        approxTotalIts = approxTotalIts + 1
++        iter_k = 0
++        iter_m = 0
++        NK_forceJacobianRefresh = forceJacobianRefresh
++        NK_rebased = .True.
++
++    end subroutine rebaseNKSolverAfterParameterChange
++
+     subroutine applyPC(in_vec, out_vec, ndof)
+ 
+         ! Apply the NK PC to the in_vec. This subroutine is ONLY used as a
+@@ -1411,6 +1451,97 @@ contains
+         end do
+     end subroutine getStates
+ 
++    subroutine resetEmbeddedCLTrajectory(maxSamples)
++        ! Reset the rank-local fixed-lift trajectory buffer for one solve.
++
++        use ADjointVars, only: nCellsLocal
++        use flowVarRefState, only: nw
++        use inputTimeSpectral, only: nTimeIntervalsSpectral
++        implicit none
++
++        integer(kind=intType), intent(in) :: maxSamples
++        integer(kind=intType) :: nDimW
++
++        if (allocated(embeddedCLTrajectoryStates)) deallocate (embeddedCLTrajectoryStates)
++        if (allocated(embeddedCLTrajectoryAlpha)) deallocate (embeddedCLTrajectoryAlpha)
++        if (allocated(embeddedCLTrajectoryCL)) deallocate (embeddedCLTrajectoryCL)
++        if (allocated(embeddedCLTrajectoryCD)) deallocate (embeddedCLTrajectoryCD)
++        if (allocated(embeddedCLTrajectoryCMZ)) deallocate (embeddedCLTrajectoryCMZ)
++        if (allocated(embeddedCLTrajectoryResidual)) deallocate (embeddedCLTrajectoryResidual)
++        if (allocated(embeddedCLTrajectoryReferenceResidual)) then
++            deallocate (embeddedCLTrajectoryReferenceResidual)
++        end if
++        if (allocated(embeddedCLTrajectoryConverged)) deallocate (embeddedCLTrajectoryConverged)
++
++        embeddedCLTrajectoryCount = 0
++        if (maxSamples <= 0) return
++
++        nDimW = nw * nCellsLocal(1_intType) * nTimeIntervalsSpectral
++        allocate (embeddedCLTrajectoryStates(nDimW, maxSamples))
++        allocate (embeddedCLTrajectoryAlpha(maxSamples))
++        allocate (embeddedCLTrajectoryCL(maxSamples))
++        allocate (embeddedCLTrajectoryCD(maxSamples))
++        allocate (embeddedCLTrajectoryCMZ(maxSamples))
++        allocate (embeddedCLTrajectoryResidual(maxSamples))
++        allocate (embeddedCLTrajectoryReferenceResidual(maxSamples))
++        allocate (embeddedCLTrajectoryConverged(maxSamples))
++    end subroutine resetEmbeddedCLTrajectory
++
++    subroutine captureEmbeddedCLTrajectory(alphaDeg, cl, cd, cmz, residual, &
++                                           referenceResidual, stateConverged)
++        ! Capture the current rank-local state before the controller rotates
++        ! it to a new angle of attack.
++
++        implicit none
++
++        real(kind=realType), intent(in) :: alphaDeg, cl, cd, cmz
++        real(kind=realType), intent(in) :: residual, referenceResidual
++        logical, intent(in) :: stateConverged
++        integer(kind=intType) :: sampleIndex, nDimW
++
++        if (.not. allocated(embeddedCLTrajectoryStates)) return
++        sampleIndex = embeddedCLTrajectoryCount + 1
++        if (sampleIndex > size(embeddedCLTrajectoryStates, 2)) return
++        nDimW = size(embeddedCLTrajectoryStates, 1)
++        call getStates(embeddedCLTrajectoryStates(:, sampleIndex), nDimW)
++        embeddedCLTrajectoryAlpha(sampleIndex) = alphaDeg
++        embeddedCLTrajectoryCL(sampleIndex) = cl
++        embeddedCLTrajectoryCD(sampleIndex) = cd
++        embeddedCLTrajectoryCMZ(sampleIndex) = cmz
++        embeddedCLTrajectoryResidual(sampleIndex) = residual
++        embeddedCLTrajectoryReferenceResidual(sampleIndex) = referenceResidual
++        embeddedCLTrajectoryConverged(sampleIndex) = stateConverged
++        embeddedCLTrajectoryCount = sampleIndex
++    end subroutine captureEmbeddedCLTrajectory
++
++    subroutine getEmbeddedCLTrajectoryCount(sampleCount)
++        implicit none
++
++        integer(kind=intType), intent(out) :: sampleCount
++
++        sampleCount = embeddedCLTrajectoryCount
++    end subroutine getEmbeddedCLTrajectoryCount
++
++    subroutine getEmbeddedCLTrajectorySample(sampleIndex, states, nDimW, alphaDeg, cl, cd, cmz, &
++                                             residual, referenceResidual, stateConverged)
++        implicit none
++
++        integer(kind=intType), intent(in) :: sampleIndex, nDimW
++        real(kind=realType), dimension(nDimW), intent(out) :: states
++        real(kind=realType), intent(out) :: alphaDeg, cl, cd, cmz
++        real(kind=realType), intent(out) :: residual, referenceResidual
++        logical, intent(out) :: stateConverged
++
++        states = embeddedCLTrajectoryStates(:, sampleIndex)
++        alphaDeg = embeddedCLTrajectoryAlpha(sampleIndex)
++        cl = embeddedCLTrajectoryCL(sampleIndex)
++        cd = embeddedCLTrajectoryCD(sampleIndex)
++        cmz = embeddedCLTrajectoryCMZ(sampleIndex)
++        residual = embeddedCLTrajectoryResidual(sampleIndex)
++        referenceResidual = embeddedCLTrajectoryReferenceResidual(sampleIndex)
++        stateConverged = embeddedCLTrajectoryConverged(sampleIndex)
++    end subroutine getEmbeddedCLTrajectorySample
++
+     subroutine getRes(res, ndimw)
+ 
+         ! Compute the residual and return result to Python
+@@ -1445,6 +1576,7 @@ contains
+                         end do
+                     end do
+                 end do
++
+             end do
+         end do
+ 
+diff --git a/src/f2py/adflow.pyf b/src/f2py/adflow.pyf
+index f52dc27a..2af212bc 100644
+--- a/src/f2py/adflow.pyf
++++ b/src/f2py/adflow.pyf
+@@ -11,7 +11,7 @@ python module libadflow
+        ! ############################################################################
+        module constants ! in :adflow:../../modules/constants.F90
+          use precision
+-         integer parameter,optional :: maxstringlen   = 256
++         integer parameter,optional :: maxstringlen   = 4096
+          integer parameter,optional :: maxcgnsnamelen =  32
+          integer(kind=inttype) parameter,optional :: eulerequations=1_inttype
+          integer(kind=inttype) parameter,optional :: nsequations=2_inttype
+@@ -402,6 +402,23 @@ python module libadflow
+            integer(kind=inttype) intent(in) :: ndimw
+          end subroutine getstates
+ 
++         subroutine getembeddedcltrajectorycount(samplecount)
++           integer(kind=inttype) intent(out) :: samplecount
++         end subroutine getembeddedcltrajectorycount
++
++         subroutine getembeddedcltrajectorysample(sampleindex,states,ndimw,alphadeg,cl,cd,cmz,residual,referenceresidual,stateconverged)
++           integer(kind=inttype) intent(in) :: sampleindex
++           real(kind=realtype) dimension(ndimw),intent(out),depend(ndimw) :: states
++           integer(kind=inttype) intent(in) :: ndimw
++           real(kind=realtype) intent(out) :: alphadeg
++           real(kind=realtype) intent(out) :: cl
++           real(kind=realtype) intent(out) :: cd
++           real(kind=realtype) intent(out) :: cmz
++           real(kind=realtype) intent(out) :: residual
++           real(kind=realtype) intent(out) :: referenceresidual
++           logical intent(out) :: stateconverged
++         end subroutine getembeddedcltrajectorysample
++
+          subroutine setstates(states,ndimw)
+            real(kind=realtype) dimension(ndimw),intent(in) :: states
+            integer(kind=inttype) optional,intent(in),check(len(states)>=ndimw),depend(states) :: ndimw=len(states)
+@@ -1114,6 +1131,23 @@ python module libadflow
+          real(kind=realtype) :: disscontmagnitude
+          real(kind=realtype) :: disscontmidpoint
+          real(kind=realtype) :: disscontsharpness
++         logical :: useprogressgate
++         integer(kind=inttype) :: progressgateminankupdates
++         real(kind=realtype) :: progressgatemaxstartratio
++         integer(kind=inttype) :: progressgateconfirmationankupdates
++         real(kind=realtype) :: progressgateconfirmationmaxstartratio
++         real(kind=realtype) :: progressgatemaxstepratio
++         real(kind=realtype) :: progressgatemaxbestratio
++         real(kind=realtype) :: progressgatereboundoverridestartratio
++         logical :: progressgatetriggered
++         integer(kind=inttype) :: progressgatereason
++         integer(kind=inttype) :: progressgateankupdates
++         real(kind=realtype) :: progressgatestartresidual
++         real(kind=realtype) :: progressgatecurrentresidual
++         real(kind=realtype) :: progressgatebestresidual
++         real(kind=realtype) :: progressgatestartratio
++         real(kind=realtype) :: progressgatestepratio
++         real(kind=realtype) :: progressgatebestratio
+        end module inputiteration
+ 
+        module inputmotion ! in :adflow:../../modules/inputParam.f90
+@@ -1209,6 +1243,32 @@ python module libadflow
+          real(kind=realtype) :: alpha
+          real(kind=realtype) :: beta
+          integer(kind=inttype) :: liftindex
++         logical :: useembeddedclcontroller
++         logical :: embeddedclsurrogatemode
++         logical :: embeddedclcapturetrajectory
++         logical :: embeddedclfrozen
++         logical :: embeddedclbudgetblocked
++         integer(kind=inttype) :: embeddedclupdatecount
++         integer(kind=inttype) :: embeddedclmaxupdates
++         real(kind=realtype) :: embeddedcltarget
++         real(kind=realtype) :: embeddedcltolerance
++         real(kind=realtype) :: embeddedclactivationtol
++         real(kind=realtype) :: embeddedclinitialslope
++         real(kind=realtype) :: embeddedclrelaxation
++         real(kind=realtype) :: embeddedclmaxdeltaalpha
++         real(kind=realtype) :: embeddedclminalpha
++         real(kind=realtype) :: embeddedclmaxalpha
++         real(kind=realtype) :: embeddedclearlyupdatethreshold
++         real(kind=realtype) :: embeddedcllargecorrectionthreshold
++         real(kind=realtype) :: embeddedclsmallcorrectionrelaxation
++         real(kind=realtype) :: embeddedclpostupdatenkswitchtol
++         real(kind=realtype) :: embeddedclmaxslope
++         real(kind=realtype) :: embeddedclcurrent
++         real(kind=realtype) :: embeddedclcurrentslope
++         real(kind=realtype) :: embeddedcllasterror
++         real(kind=realtype) :: embeddedcllastdeltaalpha
++         real(kind=realtype) :: embeddedcllastsamplealpha
++         real(kind=realtype) :: embeddedcllastsamplecl
+          real(kind=realtype) :: cavitationnumber
+          real(kind=realtype) :: cpmin_rho
+          real(kind=realtype) :: sepsenmaxrho
+diff --git a/src/modules/constants.F90 b/src/modules/constants.F90
+index ea04be88..d24944ea 100644
+--- a/src/modules/constants.F90
++++ b/src/modules/constants.F90
+@@ -9,7 +9,7 @@ module constants
+ 
+     ! Maximum numbers of characters in a string and in a cgns name
+ 
+-    integer, parameter :: maxStringLen = 256
++    integer, parameter :: maxStringLen = 4096
+     integer, parameter :: maxCGNSNameLen = 32
+     integer, parameter :: maxIterTypelen = 8
+ 
+diff --git a/src/modules/inputParam.F90 b/src/modules/inputParam.F90
+index 6ba64a3c..120fed5c 100644
+--- a/src/modules/inputParam.F90
++++ b/src/modules/inputParam.F90
+@@ -296,6 +296,27 @@ module inputIteration
+     logical :: useDissContinuation
+     real(kind=realType) :: dissContMagnitude, dissContMidpoint, dissContSharpness
+ 
++    ! Optional one-call ANK progress gate used by staged surrogate recovery.
++    ! The solver returns immediately after a completed ANK call when either
++    ! the early contraction is too weak or the residual rebounds materially.
++    logical :: useProgressGate = .false.
++    integer(kind=intType) :: progressGateMinANKUpdates = 5
++    real(kind=realType) :: progressGateMaxStartRatio = 0.30_realType
++    integer(kind=intType) :: progressGateConfirmationANKUpdates = 0
++    real(kind=realType) :: progressGateConfirmationMaxStartRatio = 0.30_realType
++    real(kind=realType) :: progressGateMaxStepRatio = 1.25_realType
++    real(kind=realType) :: progressGateMaxBestRatio = 1.25_realType
++    real(kind=realType) :: progressGateReboundOverrideStartRatio = 0.01_realType
++    logical :: progressGateTriggered = .false.
++    integer(kind=intType) :: progressGateReason = 0
++    integer(kind=intType) :: progressGateANKUpdates = 0
++    real(kind=realType) :: progressGateStartResidual = 0.0_realType
++    real(kind=realType) :: progressGateCurrentResidual = 0.0_realType
++    real(kind=realType) :: progressGateBestResidual = 0.0_realType
++    real(kind=realType) :: progressGateStartRatio = 1.0_realType
++    real(kind=realType) :: progressGateStepRatio = 1.0_realType
++    real(kind=realType) :: progressGateBestRatio = 1.0_realType
++
+ end module inputIteration
+ 
+ module inputCostFunctions
+@@ -590,6 +611,33 @@ module inputPhysics
+ 
+     real(kind=realType) :: alpha, beta
+     integer(kind=intType) :: liftIndex
++    ! Solver-internal inexact-NK fixed-lift continuation. Disabled by default.
++    logical :: useEmbeddedCLController = .false.
++    logical :: embeddedCLSurrogateMode = .false.
++    logical :: embeddedCLCaptureTrajectory = .false.
++    logical :: embeddedCLFrozen = .false.
++    logical :: embeddedCLBudgetBlocked = .false.
++    integer(kind=intType) :: embeddedCLUpdateCount = 0
++    integer(kind=intType) :: embeddedCLMaxUpdates = 6
++    real(kind=realType) :: embeddedCLTarget = 0.0_realType
++    real(kind=realType) :: embeddedCLTolerance = 1.0e-3_realType
++    real(kind=realType) :: embeddedCLActivationTol = 1.0e-6_realType
++    real(kind=realType) :: embeddedCLInitialSlope = 0.1_realType
++    real(kind=realType) :: embeddedCLRelaxation = 1.0_realType
++    real(kind=realType) :: embeddedCLMaxDeltaAlpha = 0.2_realType
++    real(kind=realType) :: embeddedCLMinAlpha = -10.0_realType
++    real(kind=realType) :: embeddedCLMaxAlpha = 20.0_realType
++    real(kind=realType) :: embeddedCLEarlyUpdateThreshold = 1.0e-2_realType
++    real(kind=realType) :: embeddedCLLargeCorrectionThreshold = 0.05_realType
++    real(kind=realType) :: embeddedCLSmallCorrectionRelaxation = 0.8_realType
++    real(kind=realType) :: embeddedCLPostUpdateNKSwitchTol = 1.0e-5_realType
++    real(kind=realType) :: embeddedCLMaxSlope = 1.0_realType
++    real(kind=realType) :: embeddedCLCurrent = 0.0_realType
++    real(kind=realType) :: embeddedCLCurrentSlope = 0.1_realType
++    real(kind=realType) :: embeddedCLLastError = 0.0_realType
++    real(kind=realType) :: embeddedCLLastDeltaAlpha = 0.0_realType
++    real(kind=realType) :: embeddedCLLastSampleAlpha = 0.0_realType
++    real(kind=realType) :: embeddedCLLastSampleCL = 0.0_realType
+     real(kind=realType) :: Mach, MachCoef, MachGrid
+     real(kind=realType) :: Reynolds, ReynoldsLength
+     real(kind=realType) :: gammaConstant, RGasDim
+diff --git a/src/solver/solvers.F90 b/src/solver/solvers.F90
+index 015e3aa5..c9640b0c 100644
+--- a/src/solver/solvers.F90
++++ b/src/solver/solvers.F90
+@@ -897,14 +897,26 @@ contains
+         !
+         use constants
+         use communication, only: myID, adflow_comm_world
+-        use NKSolver, only: NKLSFuncEvals, freestreamResset, NK_LS, &
++        use NKSolver, only: NKLSFuncEvals, freestreamResset, NK_LS, destroyNKSolver, &
+                             NK_switchTol, useNKSolver, NK_CFL, getFreeStreamResidual, &
+-                            getCurrentResidual, NKStep, computeResidualNK
++                            getCurrentResidual, NKStep, computeResidualNK, &
++                            rebaseNKSolverAfterParameterChange, resetEmbeddedCLTrajectory
+         use anksolver, only: ANK_switchTol, useANKSolver, ANK_CFL, ANKStep, destroyANKSolver
+         use inputio, only: forcedLiftFile, forcedSliceFile, forcedVolumeFile, &
+                            forcedSurfaceFile, solFile, newGridFile, surfaceSolFile, convSolFileBasename
+         use inputIteration, only: CFL, CFLCoarse, minIterNum, nCycles, &
+-                                  nCyclesCoarse, nMGSteps, nUpdateBleeds, printIterations, rkReset, timeLimit
++                                  nCyclesCoarse, nMGSteps, nUpdateBleeds, printIterations, rkReset, timeLimit, &
++                                  useProgressGate, progressGateMinANKUpdates, &
++                                  progressGateMaxStartRatio, &
++                                  progressGateConfirmationANKUpdates, &
++                                  progressGateConfirmationMaxStartRatio, &
++                                  progressGateMaxStepRatio, &
++                                  progressGateMaxBestRatio, progressGateReboundOverrideStartRatio, &
++                                  progressGateTriggered, &
++                                  progressGateReason, progressGateANKUpdates, &
++                                  progressGateStartResidual, progressGateCurrentResidual, &
++                                  progressGateBestResidual, progressGateStartRatio, &
++                                  progressGateStepRatio, progressGateBestRatio
+         use iteration, only: cycling, approxTotalIts, converged, CFLMonitor, &
+                              groundLevel, iterTot, iterType, currentLevel, rhoRes0, totalR, t0Solver, &
+                              rhoResStart, totalR0, totalRFinal, totalRStart, stepMonitor, linResMonitor, ordersConverged
+@@ -916,6 +928,13 @@ contains
+         use multiGrid, only: setCycleStrategy, executeMGCycle
+         use surfaceFamilies, only: fullFamList
+         use flowVarRefState, only: nwf
++        use inputPhysics, only: useEmbeddedCLController, embeddedCLFrozen, embeddedCLUpdateCount, &
++                                embeddedCLCurrent, embeddedCLCurrentSlope, embeddedCLInitialSlope, &
++                                embeddedCLLastError, embeddedCLLastDeltaAlpha, embeddedCLLastSampleAlpha, &
++                                embeddedCLLastSampleCL, embeddedCLBudgetBlocked, &
++                                embeddedCLSurrogateMode, embeddedCLLargeCorrectionThreshold, &
++                                embeddedCLPostUpdateNKSwitchTol, embeddedCLCaptureTrajectory, &
++                                embeddedCLMaxUpdates, alpha
+         use residuals, only: residual, initres, sourceTerms
+         use solverUtils, only: timeStep
+         implicit none
+@@ -929,7 +948,8 @@ contains
+         integer :: ierr
+         integer(kind=intType) :: nMGCycles
+         character(len=7) :: numberString
+-        logical :: absConv, relConv, firstNK, firstANK, old_writeGrid
++        logical :: absConv, relConv, firstNK, firstANK, old_writeGrid, embeddedCLAlphaChanged, &
++                   embeddedCLKeepIterating, didANKStep
+         real(kind=realType) :: nk_switchtol_save, curTime, ordersConvergedOld
+         character(len=maxStringLen) :: iterFormat
+ 
+@@ -946,6 +966,38 @@ contains
+         localSignal = noSignal
+         iterTot = 0
+ 
++        if (groundLevel == 1) then
++            progressGateTriggered = .false.
++            progressGateReason = 0
++            progressGateANKUpdates = 0
++            progressGateStartResidual = zero
++            progressGateCurrentResidual = zero
++            progressGateBestResidual = zero
++            progressGateStartRatio = one
++            progressGateStepRatio = one
++            progressGateBestRatio = one
++        end if
++
++        if (useEmbeddedCLController .and. groundLevel == 1) then
++            embeddedCLFrozen = .false.
++            embeddedCLUpdateCount = 0
++            embeddedCLBudgetBlocked = .false.
++            embeddedCLCurrent = zero
++            embeddedCLCurrentSlope = embeddedCLInitialSlope
++            embeddedCLLastError = zero
++            embeddedCLLastDeltaAlpha = zero
++            embeddedCLLastSampleAlpha = alpha * 180.0_realType / pi
++            embeddedCLLastSampleCL = zero
++        end if
++
++        if (groundLevel == 1) then
++            if (useEmbeddedCLController .and. embeddedCLCaptureTrajectory) then
++                call resetEmbeddedCLTrajectory(embeddedCLMaxUpdates)
++            else
++                call resetEmbeddedCLTrajectory(0_intType)
++            end if
++        end if
++
+         ! Determine the cycling strategy for this level.
+ 
+         call setCycleStrategy
+@@ -1020,6 +1072,12 @@ contains
+         ! Extract the rhoResStart and totalRStart
+         call getCurrentResidual(rhoResStart, totalRStart)
+ 
++        if (groundLevel == 1) then
++            progressGateStartResidual = totalRStart
++            progressGateCurrentResidual = totalRStart
++            progressGateBestResidual = totalRStart
++        end if
++
+         ! No iteration type for first residual evaluation
+         iterType = "    None"
+         ! also no CFL, step size, or linear residual for this iteration
+@@ -1043,6 +1101,8 @@ contains
+ 
+         nonlinearIteration: do while (approxTotalIts < nMGCycles)
+ 
++            didANKStep = .false.
++
+             ! Update iterTot
+             iterTot = iterTot + 1
+ 
+@@ -1080,6 +1140,7 @@ contains
+                     else
+                         call ANKStep(firstANK)
+                         firstANK = .False.
++                        didANKStep = .true.
+                         CFLMonitor = ANK_CFL
+ 
+                     end if
+@@ -1114,6 +1175,7 @@ contains
+                         call ANKStep(firstANK)
+                         firstANK = .False.
+                         firstNK = .True.
++                        didANKStep = .true.
+                         CFLMonitor = ANK_CFL
+ 
+                     else
+@@ -1152,6 +1214,64 @@ contains
+             ! Determine and write the convergence info.
+             call convergenceInfo
+ 
++            if (useProgressGate .and. groundLevel == 1 .and. didANKStep .and. .not. converged) then
++                progressGateANKUpdates = progressGateANKUpdates + 1
++                progressGateStartRatio = totalR / progressGateStartResidual
++                progressGateStepRatio = totalR / progressGateCurrentResidual
++                progressGateBestRatio = totalR / progressGateBestResidual
++                progressGateBestResidual = min(progressGateBestResidual, totalR)
++                progressGateCurrentResidual = totalR
++
++                if (progressGateANKUpdates >= progressGateMinANKUpdates) then
++                    if (((progressGateConfirmationANKUpdates == 0 .and. &
++                          progressGateANKUpdates >= progressGateMinANKUpdates) .or. &
++                         (progressGateConfirmationANKUpdates > 0 .and. &
++                          progressGateANKUpdates == progressGateMinANKUpdates)) .and. &
++                        progressGateStartRatio > progressGateMaxStartRatio) then
++                        progressGateTriggered = .true.
++                        progressGateReason = 1
++                    else if (progressGateConfirmationANKUpdates > progressGateMinANKUpdates .and. &
++                             progressGateANKUpdates == progressGateConfirmationANKUpdates .and. &
++                             progressGateStartRatio > progressGateConfirmationMaxStartRatio) then
++                        progressGateTriggered = .true.
++                        progressGateReason = 1
++                    else if (progressGateStartRatio > progressGateReboundOverrideStartRatio .and. &
++                             progressGateStepRatio > progressGateMaxStepRatio) then
++                        progressGateTriggered = .true.
++                        progressGateReason = 2
++                    else if (progressGateStartRatio > progressGateReboundOverrideStartRatio .and. &
++                             progressGateBestRatio > progressGateMaxBestRatio) then
++                        progressGateTriggered = .true.
++                        progressGateReason = 3
++                    end if
++                end if
++            end if
++
++            embeddedCLAlphaChanged = .false.
++            embeddedCLKeepIterating = .false.
++            if (useEmbeddedCLController .and. groundLevel == 1) then
++                call updateEmbeddedCLController(embeddedCLAlphaChanged, embeddedCLKeepIterating, &
++                                                approxTotalIts < nMGCycles)
++                if (embeddedCLAlphaChanged) then
++                    converged = .false.
++                    firstANK = .true.
++                    if (embeddedCLSurrogateMode) then
++                        call rebaseNKSolverAfterParameterChange( &
++                            abs(embeddedCLLastDeltaAlpha) > embeddedCLLargeCorrectionThreshold)
++                        if (abs(embeddedCLLastDeltaAlpha) > embeddedCLLargeCorrectionThreshold) then
++                            call timeStep(.false.)
++                            NK_switchtol = min(NK_switchtol, embeddedCLPostUpdateNKSwitchTol)
++                        end if
++                        firstNK = .false.
++                    else
++                        call destroyNKSolver()
++                        firstNK = .true.
++                    end if
++                else if (embeddedCLKeepIterating) then
++                    converged = .false.
++                end if
++            end if
++
+             totalRFinal = totalR
+ 
+             ! Update how far we are converged:
+@@ -1163,6 +1283,10 @@ contains
+                 exit NonLinearIteration
+             end if
+ 
++            if (progressGateTriggered) then
++                exit nonLinearIteration
++            end if
++
+             ! Exit the loop if we are converged
+             if (converged) then
+                 exit nonLinearIteration
+@@ -1235,6 +1359,153 @@ contains
+ 
+     end subroutine solveState
+ 
++    subroutine updateEmbeddedCLController(alphaChanged, keepIterating, updatesAllowed)
++        ! Solver-internal fixed-lift updates from sufficiently converged NK
++        ! states. The accepted final state still satisfies the ordinary L2
++        ! convergence target.
++#ifdef USE_COMPLEX
++        implicit none
++        logical, intent(out) :: alphaChanged
++        logical, intent(out) :: keepIterating
++        logical, intent(in) :: updatesAllowed
++
++        alphaChanged = .false.
++        keepIterating = .false.
++#else
++        use constants
++        use cgnsNames, only: cgnsCl, cgnsCd, cgnsCmz
++        use flowVarRefState, only: wInf, nwf
++        use initializeFlow, only: infChangeCorrection, updateBCDataAllLevels
++        use inputPhysics, only: alpha, embeddedCLTarget, embeddedCLTolerance, &
++                                embeddedCLActivationTol, embeddedCLInitialSlope, embeddedCLRelaxation, &
++                                embeddedCLMaxDeltaAlpha, embeddedCLMinAlpha, &
++                                embeddedCLMaxAlpha, embeddedCLCurrent, &
++                                embeddedCLCurrentSlope, embeddedCLLastError, &
++                                embeddedCLLastDeltaAlpha, embeddedCLLastSampleAlpha, &
++                                embeddedCLLastSampleCL, &
++                                embeddedCLEarlyUpdateThreshold, embeddedCLUpdateCount, &
++                                embeddedCLMaxUpdates, embeddedCLSurrogateMode, &
++                                embeddedCLLargeCorrectionThreshold, &
++                                embeddedCLSmallCorrectionRelaxation, &
++                                embeddedCLMaxSlope, &
++                                embeddedCLBudgetBlocked, embeddedCLFrozen, &
++                                embeddedCLCaptureTrajectory
++        use iteration, only: iterType, totalR, totalR0, converged
++        use monitor, only: monGlob, monNames, nMon
++        use NKSolver, only: captureEmbeddedCLTrajectory
++        implicit none
++
++        logical, intent(out) :: alphaChanged
++        logical, intent(out) :: keepIterating
++        logical, intent(in) :: updatesAllowed
++        integer(kind=intType) :: mm
++        real(kind=realType) :: alphaDeg, candidateSlope, clError, deltaAlpha, correctionRelaxation
++        real(kind=realType) :: cdCurrent, cmzCurrent
++        real(kind=realType) :: oldWinf(nwf)
++
++        alphaChanged = .false.
++        keepIterating = .false.
++        ! ANK labels also contain the substring "NK". Accept only exact NK
++        ! family states and wait until their residual reaches the CL gate.
++        if (index(iterType, "ANK") > 0 .or. index(iterType, "NK") == 0) return
++
++        cdCurrent = zero
++        cmzCurrent = zero
++        do mm = 1, nMon
++            if (monNames(mm) == cgnsCl) embeddedCLCurrent = monGlob(mm)
++            if (monNames(mm) == cgnsCd) cdCurrent = monGlob(mm)
++            if (monNames(mm) == cgnsCmz) cmzCurrent = monGlob(mm)
++        end do
++
++        alphaDeg = alpha * 180.0_realType / pi
++        clError = embeddedCLTarget - embeddedCLCurrent
++        embeddedCLLastError = clError
++        embeddedCLLastDeltaAlpha = zero
++
++        if (totalR > embeddedCLActivationTol * totalR0) return
++
++        if (abs(clError) <= embeddedCLTolerance) then
++            embeddedCLFrozen = .true.
++            return
++        end if
++
++        embeddedCLFrozen = .false.
++        if (.not. updatesAllowed) then
++            embeddedCLBudgetBlocked = .true.
++            return
++        end if
++
++        if (embeddedCLSurrogateMode) then
++            if (embeddedCLUpdateCount >= embeddedCLMaxUpdates) then
++                embeddedCLFrozen = .true.
++                return
++            end if
++
++            ! Trust the surrogate target-CL prediction through the first
++            ! complete flow convergence. Inexact lift can be strongly biased
++            ! while the predicted field settles, even when the predicted alpha
++            ! is already accurate.
++            if (embeddedCLUpdateCount == 0 .and. .not. converged) then
++                keepIterating = .true.
++                return
++            end if
++
++            ! After the first equilibrium sample, settle small corrections
++            ! completely and reserve inexact continuation for large errors.
++            if (abs(clError) <= embeddedCLEarlyUpdateThreshold .and. .not. converged) then
++                keepIterating = .true.
++                return
++            end if
++        end if
++
++        if (embeddedCLUpdateCount > 0 .and. &
++            abs(alphaDeg - embeddedCLLastSampleAlpha) > 1.0e-10_realType) then
++            candidateSlope = (embeddedCLCurrent - embeddedCLLastSampleCL) / &
++                             (alphaDeg - embeddedCLLastSampleAlpha)
++            if (candidateSlope > 0.02_realType .and. &
++                candidateSlope < embeddedCLMaxSlope) then
++                embeddedCLCurrentSlope = candidateSlope
++            end if
++        else
++            embeddedCLCurrentSlope = embeddedCLInitialSlope
++        end if
++
++        correctionRelaxation = embeddedCLRelaxation
++        if (embeddedCLSurrogateMode .and. &
++            abs(clError / embeddedCLCurrentSlope) < embeddedCLLargeCorrectionThreshold) then
++            correctionRelaxation = min(correctionRelaxation, embeddedCLSmallCorrectionRelaxation)
++        end if
++        deltaAlpha = correctionRelaxation * clError / embeddedCLCurrentSlope
++        deltaAlpha = max(-embeddedCLMaxDeltaAlpha, min(embeddedCLMaxDeltaAlpha, deltaAlpha))
++        deltaAlpha = max(embeddedCLMinAlpha - alphaDeg, &
++                         min(embeddedCLMaxAlpha - alphaDeg, deltaAlpha))
++
++        ! Reaching an alpha bound is not a parameter update.  In particular,
++        ! do not clear an already-converged flow state and re-enter NK with a
++        ! zero correction; the caller will still report the unresolved CL
++        ! error as a fixed-lift failure.
++        if (abs(deltaAlpha) <= 1.0e-10_realType) then
++            embeddedCLFrozen = .true.
++            return
++        end if
++
++        if (embeddedCLCaptureTrajectory) then
++            call captureEmbeddedCLTrajectory(alphaDeg, embeddedCLCurrent, cdCurrent, cmzCurrent, &
++                                             totalR, totalR0, converged)
++        end if
++
++        oldWinf = wInf(1:nwf)
++        embeddedCLLastSampleAlpha = alphaDeg
++        embeddedCLLastSampleCL = embeddedCLCurrent
++        embeddedCLLastDeltaAlpha = deltaAlpha
++        embeddedCLUpdateCount = embeddedCLUpdateCount + 1
++        alpha = (alphaDeg + deltaAlpha) * pi / 180.0_realType
++        call infChangeCorrection(oldWinf, zero, "rotate")
++        if (abs(deltaAlpha) > embeddedCLLargeCorrectionThreshold) call updateBCDataAllLevels()
++        alphaChanged = .true.
++#endif
++    end subroutine updateEmbeddedCLController
++
+     subroutine convergenceInfo
+         !
+         !       convergenceInfo computes and writes the convergence info to

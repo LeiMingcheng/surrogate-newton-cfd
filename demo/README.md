@@ -86,7 +86,7 @@ DEMO_START_SURROGATE=0 DEMO_SURROGATE_PORT=65432 \
 ```
 
 The Web and native Surrogate endpoints remain restricted to `127.0.0.1` or
-`localhost`. Access a remote internal deployment through an SSH tunnel:
+`localhost`. Access a remote deployment through an SSH tunnel:
 
 ```bash
 ssh -N -L 8080:127.0.0.1:8080 your-server-alias

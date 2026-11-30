@@ -38,22 +38,79 @@ def _path_text(value: str | Path | None) -> str:
 
 @dataclass(frozen=True)
 class FixedLiftContext:
-    """Native ADFLOW solveCL controls for one resume case."""
+    """ADFLOW fixed-lift controls for one resume case."""
 
     target_cl: float
     cl_tolerance: float
     max_aoa_solves: int
+    driver: str = "native_solvecl"
+    enforce_alpha_bounds: bool = False
+    inf_change_correction_type: str = "offset"
     cl_alpha_guess: float = 0.1
     delta_alpha: float = 0.5
     total_time_limit_s: float = 30.0
+    intermediate_nk_tolerance: float = 1.0e-6
+    relaxation: float = 1.0
+    min_alpha: float = -10.0
+    max_alpha: float = 20.0
+    early_update_threshold: float = 1.0e-2
+    max_updates: int = 6
+    large_correction_threshold: float = 5.0e-2
+    small_correction_relaxation: float = 0.8
+    post_update_nk_switch_tolerance: float = 1.0e-5
+    max_slope: float = 1.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "target_cl", float(self.target_cl))
         object.__setattr__(self, "cl_tolerance", float(self.cl_tolerance))
         object.__setattr__(self, "max_aoa_solves", int(self.max_aoa_solves))
+        object.__setattr__(self, "driver", str(self.driver).strip().lower())
+        object.__setattr__(
+            self,
+            "inf_change_correction_type",
+            str(self.inf_change_correction_type).strip().lower(),
+        )
         object.__setattr__(self, "cl_alpha_guess", float(self.cl_alpha_guess))
         object.__setattr__(self, "delta_alpha", float(self.delta_alpha))
         object.__setattr__(self, "total_time_limit_s", float(self.total_time_limit_s))
+        object.__setattr__(
+            self,
+            "intermediate_nk_tolerance",
+            float(self.intermediate_nk_tolerance),
+        )
+        object.__setattr__(self, "relaxation", float(self.relaxation))
+        object.__setattr__(self, "min_alpha", float(self.min_alpha))
+        object.__setattr__(self, "max_alpha", float(self.max_alpha))
+        object.__setattr__(
+            self,
+            "early_update_threshold",
+            float(self.early_update_threshold),
+        )
+        object.__setattr__(self, "max_updates", int(self.max_updates))
+        object.__setattr__(
+            self,
+            "large_correction_threshold",
+            float(self.large_correction_threshold),
+        )
+        object.__setattr__(
+            self,
+            "small_correction_relaxation",
+            float(self.small_correction_relaxation),
+        )
+        object.__setattr__(
+            self,
+            "post_update_nk_switch_tolerance",
+            float(self.post_update_nk_switch_tolerance),
+        )
+        object.__setattr__(self, "max_slope", float(self.max_slope))
+        if self.driver not in {"native_solvecl", "surrogate_adapted"}:
+            raise ContractError(
+                "FixedLiftContext.driver must be native_solvecl or surrogate_adapted"
+            )
+        if self.inf_change_correction_type not in {"offset", "rotate"}:
+            raise ContractError(
+                "FixedLiftContext.inf_change_correction_type must be offset or rotate"
+            )
         if self.cl_tolerance <= 0.0:
             raise ContractError("FixedLiftContext.cl_tolerance must be positive")
         if self.max_aoa_solves <= 0:
@@ -62,15 +119,41 @@ class FixedLiftContext:
             raise ContractError("FixedLiftContext slope guess and alpha delta must be nonzero")
         if self.total_time_limit_s <= 0.0:
             raise ContractError("FixedLiftContext.total_time_limit_s must be positive")
+        if (
+            self.intermediate_nk_tolerance <= 0.0
+            or self.relaxation <= 0.0
+            or self.early_update_threshold <= 0.0
+            or self.max_updates <= 0
+            or self.large_correction_threshold <= 0.0
+            or self.small_correction_relaxation <= 0.0
+            or self.post_update_nk_switch_tolerance <= 0.0
+            or self.max_slope <= 0.0
+        ):
+            raise ContractError("FixedLiftContext controller values must be positive")
+        if self.max_alpha <= self.min_alpha:
+            raise ContractError("FixedLiftContext alpha bounds must be increasing")
 
     def to_dict(self) -> JsonDict:
         return {
             "target_cl": self.target_cl,
             "cl_tolerance": self.cl_tolerance,
             "max_aoa_solves": self.max_aoa_solves,
+            "driver": self.driver,
+            "enforce_alpha_bounds": self.enforce_alpha_bounds,
+            "inf_change_correction_type": self.inf_change_correction_type,
             "cl_alpha_guess": self.cl_alpha_guess,
             "delta_alpha": self.delta_alpha,
             "total_time_limit_s": self.total_time_limit_s,
+            "intermediate_nk_tolerance": self.intermediate_nk_tolerance,
+            "relaxation": self.relaxation,
+            "min_alpha": self.min_alpha,
+            "max_alpha": self.max_alpha,
+            "early_update_threshold": self.early_update_threshold,
+            "max_updates": self.max_updates,
+            "large_correction_threshold": self.large_correction_threshold,
+            "small_correction_relaxation": self.small_correction_relaxation,
+            "post_update_nk_switch_tolerance": self.post_update_nk_switch_tolerance,
+            "max_slope": self.max_slope,
         }
 
 

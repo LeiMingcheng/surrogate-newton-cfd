@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+from itertools import islice
+import math
 from dataclasses import dataclass
 from pathlib import Path
 import re
-from typing import Iterable
+from typing import Any, Iterable, Mapping
 
 from .exceptions import ContractError
 from .metrics import aggregate_results as aggregate_metric_results
@@ -14,12 +16,19 @@ from .payload import (
     Manifest,
     ManifestJob,
     load_manifest_dict,
+    merge_manifests,
     write_case_payload,
     write_geometry_bundle,
     write_manifest,
     resume_case_from_payload,
 )
-from .plans import ResumePlan, StagePlan, resume_plan_from_dict
+from .plans import (
+    RUNTIME_WORK_OVERRIDE_SCHEMA,
+    ResumePlan,
+    StagePlan,
+    plan_with_runtime_work_override,
+    resume_plan_from_dict,
+)
 from .schema import ResumeCase
 from .solver import (
     ADflowBackend,
@@ -89,7 +98,7 @@ def _slug(text: str) -> str:
 def _output_root(output_dir: str) -> Path:
     if not str(output_dir).strip():
         raise ContractError("output_dir is required for export_cases")
-    root = Path(output_dir)
+    root = Path(output_dir).expanduser().resolve()
     if root.exists() and not root.is_dir():
         raise ContractError(f"output_dir must be a directory: {root}")
     root.mkdir(parents=True, exist_ok=True)
@@ -134,6 +143,7 @@ class NKResumePipeline:
         *,
         output_dir: str,
         manifest_name: str = "manifest.json",
+        time_limit_s_by_case_id: Mapping[str, float] | None = None,
     ) -> ExportResult:
         case_tuple = tuple(cases)
         if not case_tuple:
@@ -147,6 +157,29 @@ class NKResumePipeline:
         geometry_dir.mkdir(exist_ok=True)
         payload_dir.mkdir(exist_ok=True)
         result_dir.mkdir(exist_ok=True)
+
+        runtime_time_limits = {
+            str(case_id): float(value)
+            for case_id, value in dict(time_limit_s_by_case_id or {}).items()
+        }
+        invalid_time_limits = {
+            case_id: value
+            for case_id, value in runtime_time_limits.items()
+            if not math.isfinite(value) or value <= 0.0
+        }
+        if invalid_time_limits:
+            raise ContractError(
+                "time_limit_s_by_case_id values must be finite and positive: "
+                f"{invalid_time_limits}"
+            )
+        unknown_case_ids = set(runtime_time_limits) - {
+            case.case_id for case in case_tuple
+        }
+        if unknown_case_ids:
+            raise ContractError(
+                "time_limit_s_by_case_id contains unknown cases: "
+                f"{sorted(unknown_case_ids)}"
+            )
 
         jobs: list[ManifestJob] = []
         geometry_paths: list[str] = []
@@ -165,20 +198,27 @@ class NKResumePipeline:
             case_result_dir = result_dir / stem
             case_result_dir.mkdir(exist_ok=True)
             result_path = str(case_result_dir / f"{stem}.result.json")
+            job_metadata: dict[str, Any] = {
+                "case_id": case.case_id,
+                "state_name": case.prediction.state_name,
+                "solver_options": solver_options_for_stage(
+                    stage,
+                    options_version=case.solver_context.options_version,
+                    l2conv=case.solver_context.l2conv,
+                ),
+            }
+            if case.case_id in runtime_time_limits:
+                job_metadata["runtime_work_override"] = {
+                    "schema_version": RUNTIME_WORK_OVERRIDE_SCHEMA,
+                    "stage_name": case.prediction.state_name,
+                    "time_limit_s": runtime_time_limits[case.case_id],
+                }
             jobs.append(
                 ManifestJob(
                     payload=payload_ref,
                     result_path=result_path,
                     output_dir=str(case_result_dir),
-                    metadata={
-                        "case_id": case.case_id,
-                        "state_name": case.prediction.state_name,
-                        "solver_options": solver_options_for_stage(
-                            stage,
-                            options_version=case.solver_context.options_version,
-                            l2conv=case.solver_context.l2conv,
-                        ),
-                    },
+                    metadata=job_metadata,
                 )
             )
             geometry_paths.append(bundle_ref.path)
@@ -201,6 +241,85 @@ class NKResumePipeline:
             geometry_bundle_paths=tuple(geometry_paths),
             payload_paths=tuple(payload_paths),
             result_paths=tuple(result_paths),
+        )
+
+    def export_cases_batched(
+        self,
+        cases: Iterable[ResumeCase],
+        plan: ResumePlan,
+        *,
+        output_dir: str,
+        batch_size: int = 128,
+        manifest_name: str = "manifest.json",
+        time_limit_s_by_case_id: Mapping[str, float] | None = None,
+    ) -> ExportResult:
+        """Stream cases through bounded exports and merge their manifests."""
+
+        size = int(batch_size)
+        if size <= 0:
+            raise ContractError("batch_size must be positive")
+        root = _output_root(output_dir)
+        iterator = iter(cases)
+        runtime_time_limits = {
+            str(case_id): float(value)
+            for case_id, value in dict(time_limit_s_by_case_id or {}).items()
+        }
+        seen_case_ids: set[str] = set()
+        chunk_results: list[ExportResult] = []
+        chunk_index = 0
+        while True:
+            batch = tuple(islice(iterator, size))
+            if not batch:
+                break
+            batch_case_ids = {case.case_id for case in batch}
+            seen_case_ids.update(batch_case_ids)
+            batch_limits = {
+                case_id: value
+                for case_id, value in runtime_time_limits.items()
+                if case_id in batch_case_ids
+            }
+            chunk_results.append(
+                self.export_cases(
+                    batch,
+                    plan,
+                    output_dir=str(root / "chunks" / f"chunk_{chunk_index:05d}"),
+                    time_limit_s_by_case_id=batch_limits,
+                )
+            )
+            chunk_index += 1
+        if not chunk_results:
+            raise ContractError("export_cases_batched requires at least one ResumeCase")
+        unknown_case_ids = set(runtime_time_limits) - seen_case_ids
+        if unknown_case_ids:
+            raise ContractError(
+                "time_limit_s_by_case_id contains unknown cases: "
+                f"{sorted(unknown_case_ids)}"
+            )
+        manifest_path = merge_manifests(
+            (result.manifest_path for result in chunk_results),
+            root / manifest_name,
+            metadata={
+                "export_root": str(root),
+                "package": "NK_resume",
+                "mode": "clean_payload_export_batched",
+                "batch_size": size,
+                "chunk_count": len(chunk_results),
+            },
+        )
+        return ExportResult(
+            manifest_path=manifest_path,
+            job_count=sum(result.job_count for result in chunk_results),
+            geometry_bundle_paths=tuple(
+                path
+                for result in chunk_results
+                for path in result.geometry_bundle_paths
+            ),
+            payload_paths=tuple(
+                path for result in chunk_results for path in result.payload_paths
+            ),
+            result_paths=tuple(
+                path for result in chunk_results for path in result.result_paths
+            ),
         )
 
     def replay_manifest(self, manifest_path: str) -> PipelineResult:
@@ -241,10 +360,15 @@ class NKResumePipeline:
         result_paths: list[str] = []
         for job in replay_plan.jobs:
             case = resume_case_from_payload(job.payload_path)
+            job_plan = plan_with_runtime_work_override(
+                plan,
+                state_name=job.state_name,
+                job_metadata=job.metadata,
+            )
             result = solver_backend.project(
                 ProjectionRequest(
                     case=case,
-                    plan=plan,
+                    plan=job_plan,
                     output_dir=job.output_dir,
                     metadata={
                         "manifest_path": str(manifest_path),

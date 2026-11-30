@@ -102,6 +102,8 @@ assert Path(cgnsutilities_extension.__file__).resolve().is_relative_to(expected_
 assert hasattr(pyHyp, "resetForNewSurface")
 assert hasattr(libadflow.initializeflow, "reinitafterinjection")
 assert hasattr(libadflow.initializeflow, "rebuildrestartderivedstateaftersetinfo")
+assert hasattr(libadflow.inputiteration, "useprogressgate")
+assert hasattr(libadflow.inputiteration, "progressgatetriggered")
 print("compiled solver hooks: ok")
 PY
 

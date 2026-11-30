@@ -7,15 +7,21 @@ from dataclasses import dataclass, field
 import importlib
 import json
 import math
+import os
 from pathlib import Path
 import time
 from typing import Any, Callable
 
+import h5py
 import numpy as np
 
 from ..exceptions import ContractError, NotMigratedError
 from ..geometry import cgns_geometry_key, resolve_cgns_ref
 from ..metrics import (
+    ADFLOW_CMZ_SIGN_CONVENTION,
+    STANDARD_MOMENT_REFERENCE,
+    STANDARD_MOMENT_SIGN_CONVENTION,
+    adflow_cmz_to_standard_cm,
     compute_field_force_coefficients,
     field_metrics,
     force_metrics,
@@ -40,6 +46,8 @@ AeroProblemFactory = Callable[..., Any]
 StateInjector = Callable[..., Mapping[str, Any] | None]
 StateExtractor = Callable[..., Any]
 ForceCoefficientCalculator = Callable[[Any, Any, Any], Mapping[str, Any]]
+ADFLOW_CONVERGENCE_HISTORY_SCHEMA = "adflow_convergence_history_v1"
+ADFLOW_EFFECTIVE_OPTIONS_SCHEMA = "adflow_effective_options_v1"
 
 
 def _default_mpi_comm() -> Any:
@@ -75,6 +83,13 @@ def _comm_bcast(comm: Any, value: Any, *, root: int = 0) -> Any:
     if callable(broadcast):
         return broadcast(value, root=root)
     return value
+
+
+def _comm_allgather(comm: Any, value: Any) -> list[Any]:
+    gather = getattr(comm, "allgather", None)
+    if callable(gather):
+        return list(gather(value))
+    return [value]
 
 
 def _metadata(value: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -113,6 +128,141 @@ def _finite_float(value: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return out if math.isfinite(out) else None
+
+
+def _required_effective_option_names() -> tuple[str, ...]:
+    return (
+        "gridFile",
+        "outputDirectory",
+        "nCycles",
+        "L2Convergence",
+        "timeLimit",
+        "NKSwitchTol",
+        "useANKSolver",
+        "useNKSolver",
+        "useProgressGate",
+        "progressGateMinANKUpdates",
+        "progressGateMaxStartRatio",
+        "progressGateConfirmationANKUpdates",
+        "progressGateConfirmationMaxStartRatio",
+        "progressGateMaxStepRatio",
+        "progressGateMaxBestRatio",
+        "progressGateReboundOverrideStartRatio",
+        "storeConvHist",
+        "monitorVariables",
+        "printIterations",
+    )
+
+
+def _options_equal(actual: Any, requested: Any) -> bool:
+    actual = _jsonable(actual)
+    requested = _jsonable(requested)
+    if isinstance(actual, bool) or isinstance(requested, bool):
+        return type(actual) is type(requested) and actual == requested
+    if isinstance(actual, (int, float)) and isinstance(requested, (int, float)):
+        return math.isclose(
+            float(actual),
+            float(requested),
+            rel_tol=1.0e-13,
+            abs_tol=1.0e-15,
+        )
+    if isinstance(actual, list) and isinstance(requested, list):
+        return [str(value).lower() for value in actual] == [
+            str(value).lower() for value in requested
+        ]
+    return actual == requested
+
+
+def _effective_adflow_options(
+    solver: Any,
+    requested: Mapping[str, Any],
+    comm: Any,
+) -> dict[str, Any]:
+    """Read back the public and low-level settings before a formal solve."""
+
+    public: dict[str, Any] = {}
+    mismatches: dict[str, Any] = {}
+    for name in _required_effective_option_names():
+        try:
+            actual = solver.getOption(name)
+        except Exception as exc:
+            raise ContractError(
+                f"Required ADflow option cannot be read back: {name}: {exc}"
+            ) from exc
+        public[name] = _jsonable(actual)
+        if name in requested and not _options_equal(actual, requested[name]):
+            mismatches[name] = {
+                "requested": _jsonable(requested[name]),
+                "effective": _jsonable(actual),
+            }
+    if mismatches:
+        raise ContractError(
+            "ADflow public option read-back differs from the requested contract: "
+            f"{mismatches}"
+        )
+
+    iteration = solver.adflow.inputiteration
+    nk_solver = solver.adflow.nksolver
+    low_level = {
+        "inputiteration.ncycles": int(iteration.ncycles),
+        "inputiteration.l2conv": float(iteration.l2conv),
+        "inputiteration.timelimit": float(iteration.timelimit),
+        "inputiteration.useprogressgate": bool(iteration.useprogressgate),
+        "inputiteration.progressgateminankupdates": int(
+            iteration.progressgateminankupdates
+        ),
+        "inputiteration.progressgatemaxstartratio": float(
+            iteration.progressgatemaxstartratio
+        ),
+        "inputiteration.progressgateconfirmationankupdates": int(
+            iteration.progressgateconfirmationankupdates
+        ),
+        "inputiteration.progressgateconfirmationmaxstartratio": float(
+            iteration.progressgateconfirmationmaxstartratio
+        ),
+        "inputiteration.progressgatemaxstepratio": float(
+            iteration.progressgatemaxstepratio
+        ),
+        "inputiteration.progressgatemaxbestratio": float(
+            iteration.progressgatemaxbestratio
+        ),
+        "inputiteration.progressgatereboundoverridestartratio": float(
+            iteration.progressgatereboundoverridestartratio
+        ),
+        "nksolver.nk_switchtol": float(nk_solver.nk_switchtol),
+    }
+    local = {
+        "rank": _comm_rank(comm),
+        "public_get_option": public,
+        "low_level": low_level,
+    }
+    per_rank = _comm_allgather(comm, local)
+    signatures = {
+        json.dumps(
+            {
+                "public_get_option": row["public_get_option"],
+                "low_level": row["low_level"],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        for row in per_rank
+    }
+    if len(signatures) != 1:
+        raise ContractError(
+            "MPI ranks disagree on effective ADflow options: "
+            f"{_jsonable(per_rank)}"
+        )
+    return {
+        "schema_version": ADFLOW_EFFECTIVE_OPTIONS_SCHEMA,
+        "requested": {
+            name: _jsonable(requested[name])
+            for name in _required_effective_option_names()
+            if name in requested
+        },
+        "mpi_size": _comm_size(comm),
+        "per_rank": per_rank,
+    }
 
 
 def _numeric_series(value: Any, *, name: str) -> tuple[float, ...]:
@@ -199,8 +349,12 @@ def _aero_problem_kwargs(request: ProjectionRequest) -> dict[str, Any]:
         "T": float(mapping.get("temperature", mapping.get("T", 300.0))),
         "areaRef": float(mapping.get("area_ref", mapping.get("areaRef", 1.0))),
         "chordRef": float(mapping.get("chord_ref", mapping.get("chordRef", 1.0))),
-        "xRef": float(mapping.get("x_ref", mapping.get("xRef", 0.0))),
-        "yRef": float(mapping.get("y_ref", mapping.get("yRef", 0.0))),
+        "xRef": float(
+            mapping.get("x_ref", mapping.get("xRef", STANDARD_MOMENT_REFERENCE[0]))
+        ),
+        "yRef": float(
+            mapping.get("y_ref", mapping.get("yRef", STANDARD_MOMENT_REFERENCE[1]))
+        ),
         "zRef": float(mapping.get("z_ref", mapping.get("zRef", 0.0))),
         "evalFuncs": ["cl", "cd", "cmz", "cdp", "cdv"],
     }
@@ -339,6 +493,233 @@ def _solver_counters(solver: Any) -> dict[str, Any]:
     }
 
 
+def _history_float(value: Any) -> float | None:
+    number = float(value)
+    return number if math.isfinite(number) else None
+
+
+def _manifest_job_metadata(request: ProjectionRequest) -> dict[str, Any]:
+    manifest_job = request.metadata.get("manifest_job")
+    if not isinstance(manifest_job, Mapping):
+        return {}
+    metadata = manifest_job.get("metadata")
+    return dict(metadata) if isinstance(metadata, Mapping) else {}
+
+
+def _capture_solver_history(request: ProjectionRequest) -> bool:
+    return bool(_manifest_job_metadata(request).get("capture_solver_history", False))
+
+
+def _use_default_uniform_initialization(request: ProjectionRequest) -> bool:
+    initialization = str(
+        _manifest_job_metadata(request).get("initialization", "surrogate")
+    ).strip().lower()
+    return initialization == "uniform"
+
+
+def _convergence_history_payload(solver: Any) -> dict[str, Any]:
+    """Return reliable JSON-safe convergence rows without decoding solver type.
+
+    The ADFLOW release used by PIR-DM returns corrupt bytes from
+    ``getsolvertypearray``.  Its public ``getConvergenceHistory`` therefore raises
+    ``UnicodeDecodeError`` even though the numeric monitor arrays are valid.  Read
+    those arrays through the same public-class helpers while explicitly declaring
+    unavailable solver-type and solver-data columns.
+    """
+
+    comm = getattr(solver, "comm", None)
+    if _comm_rank(comm) == 0:
+        monitor = solver.adflow.monitor
+        convergence = np.asarray(solver._trimHistoryData(monitor.convarray))
+        solver_data = np.asarray(solver._trimHistoryData(monitor.solverdataarray))
+        raw_names = solver.adflow.utils.getmonitorvariablenames(int(monitor.nmon))
+        monitor_names = tuple(solver._convertFortranStringArrayToList(raw_names))
+        root_payload = (convergence, solver_data, monitor_names)
+    else:
+        root_payload = None
+    convergence, solver_data, monitor_names = _comm_bcast(
+        comm,
+        root_payload,
+        root=0,
+    )
+
+    convergence = np.asarray(convergence)
+    solver_data = np.asarray(solver_data)
+    if convergence.ndim != 2:
+        raise ContractError(
+            "Figure recovery convergence-history capture requires a steady ADFLOW "
+            f"monitor array; received shape {convergence.shape}"
+        )
+    if convergence.shape[1] != len(monitor_names):
+        raise ContractError(
+            "ADflow convergence monitor-name count does not match its numeric "
+            f"array: names={len(monitor_names)}, shape={convergence.shape}"
+        )
+    if solver_data.ndim != 2 or solver_data.shape[0] != convergence.shape[0]:
+        raise ContractError(
+            "ADflow solver-data and monitor histories have inconsistent shapes: "
+            f"solver_data={solver_data.shape}, monitors={convergence.shape}"
+        )
+
+    normalized_names = {
+        str(name).strip().lower(): index for index, name in enumerate(monitor_names)
+    }
+    aliases = {
+        "total_r": ("totalr",),
+        "resrho": ("resrho", "rsdmassrms"),
+        "cl": ("cl", "coeflift"),
+        "cd": ("cd", "coefdrag"),
+        "cmz": ("cmz", "coefmomentz"),
+    }
+    monitor_columns: dict[str, np.ndarray] = {}
+    monitor_sources: dict[str, str] = {}
+    for output_name, candidates in aliases.items():
+        for candidate in candidates:
+            if candidate in normalized_names:
+                index = normalized_names[candidate]
+                monitor_columns[output_name] = convergence[:, index]
+                monitor_sources[output_name] = str(monitor_names[index])
+                break
+    if "total_r" not in monitor_columns:
+        raise ContractError(
+            "ADflow convergence monitor array does not contain the required totalR"
+        )
+
+    row_count = int(convergence.shape[0])
+    solver_data_available = bool(
+        solver_data.shape[1] >= 4
+        and np.any(np.isfinite(solver_data[:, :4]) & (solver_data[:, :4] != 0.0))
+    )
+
+    rows: list[dict[str, Any]] = []
+    for index in range(row_count):
+        row = {
+            "row": index,
+            "iter_type": None,
+        }
+        row.update(
+            {
+                name: _history_float(values[index])
+                for name, values in monitor_columns.items()
+            }
+        )
+        if solver_data_available:
+            solver_row = {
+                "total_minor_iterations": int(solver_data[index, 0]),
+                "cfl": _history_float(solver_data[index, 1]),
+                "step": _history_float(solver_data[index, 2]),
+                "linear_residual": _history_float(solver_data[index, 3]),
+            }
+            if solver_data.shape[1] >= 5:
+                solver_row["wall_time_sec"] = _history_float(
+                    solver_data[index, 4]
+                )
+            row.update(solver_row)
+        rows.append(row)
+    return {
+        "schema_version": ADFLOW_CONVERGENCE_HISTORY_SCHEMA,
+        "source": "adflow_numeric_monitor_arrays",
+        "iter_type_source": "unavailable_corrupt_adflow_type_array",
+        "solver_data_available": solver_data_available,
+        "monitor_sources": monitor_sources,
+        "row_count": row_count,
+        "rows": rows,
+    }
+
+
+def _progress_gate_payload(solver: Any) -> dict[str, Any]:
+    """Return the solver-internal ANK progress-gate decision."""
+
+    module = solver.adflow.inputiteration
+    if not bool(module.useprogressgate):
+        return {}
+    reason_code = int(module.progressgatereason)
+    reason_names = {
+        0: "not_triggered",
+        1: "insufficient_early_contraction",
+        2: "single_step_rebound",
+        3: "rebound_over_best",
+    }
+    if reason_code not in reason_names:
+        raise ContractError(f"Unknown ADFLOW progress-gate reason: {reason_code}")
+
+    ank_updates = int(module.progressgateankupdates)
+    return {
+        "schema_version": "adflow_progress_gate_v1",
+        "triggered": bool(module.progressgatetriggered),
+        "reason_code": reason_code,
+        "reason": reason_names[reason_code],
+        "ank_updates": ank_updates,
+        "start_residual": float(module.progressgatestartresidual),
+        "current_residual": float(module.progressgatecurrentresidual),
+        "best_residual": float(module.progressgatebestresidual),
+        "current_over_start": float(module.progressgatestartratio),
+        "current_over_previous": float(module.progressgatestepratio),
+        "current_over_best": float(module.progressgatebestratio),
+        "rebound_override_start_ratio": float(
+            module.progressgatereboundoverridestartratio
+        ),
+        "confirmation_ank_updates": int(
+            module.progressgateconfirmationankupdates
+        ),
+        "confirmation_max_start_ratio": float(
+            module.progressgateconfirmationmaxstartratio
+        ),
+    }
+
+
+def _surrogate_adapted_fixed_lift_options(fixed_lift: Any) -> dict[str, Any]:
+    """Translate the validated Surrogate-adapted controller to ADFLOW options."""
+
+    return {
+        "useInexactNKFixedLift": True,
+        "fixedLiftTargetCL": float(fixed_lift.target_cl),
+        "fixedLiftCLTol": float(fixed_lift.cl_tolerance),
+        "fixedLiftIntermediateNKTol": float(
+            fixed_lift.intermediate_nk_tolerance
+        ),
+        "fixedLiftInitialSlope": float(fixed_lift.cl_alpha_guess),
+        "fixedLiftRelaxation": float(fixed_lift.relaxation),
+        "fixedLiftMaxDeltaAlpha": float(fixed_lift.delta_alpha),
+        "fixedLiftMinAlpha": float(fixed_lift.min_alpha),
+        "fixedLiftMaxAlpha": float(fixed_lift.max_alpha),
+        "fixedLiftSurrogateMode": True,
+        "fixedLiftCaptureTrajectory": True,
+        "fixedLiftEarlyUpdateThreshold": float(
+            fixed_lift.early_update_threshold
+        ),
+        "fixedLiftMaxUpdates": int(fixed_lift.max_updates),
+        "fixedLiftLargeCorrectionThreshold": float(
+            fixed_lift.large_correction_threshold
+        ),
+        "fixedLiftSmallCorrectionRelaxation": float(
+            fixed_lift.small_correction_relaxation
+        ),
+        "fixedLiftPostUpdateNKSwitchTol": float(
+            fixed_lift.post_update_nk_switch_tolerance
+        ),
+        "fixedLiftMaxSlope": float(fixed_lift.max_slope),
+        "infChangeCorrectionType": "rotate",
+    }
+
+
+def _surrogate_adapted_controller_trace(solver: Any) -> dict[str, Any]:
+    physics = solver.adflow.inputphysics
+    return {
+        "current_cl": float(physics.embeddedclcurrent),
+        "last_cl_error_target_minus_current": float(
+            physics.embeddedcllasterror
+        ),
+        "current_slope_cl_per_deg": float(physics.embeddedclcurrentslope),
+        "last_delta_alpha_deg": float(physics.embeddedcllastdeltaalpha),
+        "alpha_update_count": int(physics.embeddedclupdatecount),
+        "budget_blocked_update": bool(physics.embeddedclbudgetblocked),
+        "last_sample_alpha_deg": float(physics.embeddedcllastsamplealpha),
+        "last_sample_cl": float(physics.embeddedcllastsamplecl),
+        "frozen": bool(physics.embeddedclfrozen),
+    }
+
+
 def _history_getter_without_solver_type(
     solver: Any,
     *,
@@ -381,6 +762,83 @@ def _history_getter_without_solver_type(
     return getter
 
 
+def _bounded_native_solve_cl(
+    solver: Any,
+    aero_problem: Any,
+    fixed_lift: Any,
+) -> dict[str, Any]:
+    """Run full-flow secant updates while keeping every AoA inside the contract."""
+
+    lower = float(fixed_lift.min_alpha)
+    upper = float(fixed_lift.max_alpha)
+    target_cl = float(fixed_lift.target_cl)
+    tolerance = float(fixed_lift.cl_tolerance)
+    slope = float(fixed_lift.cl_alpha_guess)
+    alpha = float(np.clip(float(aero_problem.alpha), lower, upper))
+    previous_alpha: float | None = None
+    previous_error: float | None = None
+    history: list[dict[str, Any]] = []
+    converged = False
+    stop_reason = "max_aoa_solves"
+    cl = float("nan")
+    error = float("nan")
+    started = time.perf_counter()
+
+    for _ in range(int(fixed_lift.max_aoa_solves)):
+        aero_problem.alpha = alpha
+        _call_solver_once(solver, aero_problem)
+        history.append(solver.getConvergenceHistory())
+        cl = float(solver.getSolution()["cl"])
+        error = cl - target_cl
+        iteration = solver.adflow.iteration
+        residual_ratio = float(iteration.totalrfinal / iteration.totalr0)
+        converged = bool(
+            abs(error) < tolerance
+            and residual_ratio <= float(solver.getOption("L2Convergence"))
+        )
+        if converged:
+            stop_reason = "converged"
+            break
+        if bool(getattr(aero_problem, "fatalFail", False)):
+            stop_reason = "fatal_solver_failure"
+            break
+        if bool(getattr(aero_problem, "solveFailed", False)):
+            stop_reason = "solver_failure"
+            break
+        if time.perf_counter() - started >= float(fixed_lift.total_time_limit_s):
+            stop_reason = "total_time_budget_exhausted"
+            break
+
+        if previous_alpha is not None and previous_error is not None:
+            alpha_delta = alpha - previous_alpha
+            if abs(alpha_delta) > 1.0e-12:
+                secant_slope = (error - previous_error) / alpha_delta
+                if math.isfinite(secant_slope) and abs(secant_slope) > 1.0e-8:
+                    slope = secant_slope
+        proposal = alpha - error / slope
+        bounded = float(np.clip(proposal, lower, upper))
+        if abs(bounded - alpha) <= 1.0e-12:
+            stop_reason = "aoa_bound_reached"
+            break
+        previous_alpha = alpha
+        previous_error = error
+        alpha = bounded
+
+    return {
+        "converged": converged,
+        "iterations": len(history),
+        "alpha": float(aero_problem.alpha),
+        "cl": cl,
+        "clstar": target_cl,
+        "error": error,
+        "clalpha": slope,
+        "time": float(time.perf_counter() - started),
+        "history": history,
+        "stop_reason": stop_reason,
+        "alpha_bounds": [lower, upper],
+    }
+
+
 def _verified_residual_l2(solver: Any, aero_problem: Any, comm: Any) -> float:
     residual = np.asarray(solver.getResidual(aero_problem), dtype=np.float64).reshape(-1)
     squared = float(np.dot(residual, residual))
@@ -390,7 +848,20 @@ def _verified_residual_l2(solver: Any, aero_problem: Any, comm: Any) -> float:
 
 
 def _set_runtime_solver_options(solver: Any, options: Mapping[str, Any]) -> None:
-    for name in ("outputDirectory", "nCycles", "L2Convergence", "timeLimit"):
+    for name in (
+        "outputDirectory",
+        "nCycles",
+        "L2Convergence",
+        "timeLimit",
+        "useProgressGate",
+        "progressGateMinANKUpdates",
+        "progressGateMaxStartRatio",
+        "progressGateConfirmationANKUpdates",
+        "progressGateConfirmationMaxStartRatio",
+        "progressGateMaxStepRatio",
+        "progressGateMaxBestRatio",
+        "progressGateReboundOverrideStartRatio",
+    ):
         solver.setOption(name, options[name])
 
 
@@ -408,12 +879,36 @@ def _field_force_coefficients(
     flow_conditions: Any = request.case.solver_context.flow_conditions_dict
     if not flow_conditions:
         flow_conditions = request.case.solver_context.flow_conditions
-    compute_coefficients = calculator or compute_field_force_coefficients
-    raw = compute_coefficients(
-        np.asarray(post_field, dtype=np.float64),
-        np.asarray(request.case.geometry.coords_vertex, dtype=np.float64),
-        flow_conditions,
+    field = np.asarray(post_field, dtype=np.float64)
+    coords_vertex = np.asarray(
+        request.case.geometry.coords_vertex,
+        dtype=np.float64,
     )
+    if calculator is None:
+        mapping = request.case.solver_context.flow_conditions_dict
+        raw = compute_field_force_coefficients(
+            field,
+            coords_vertex,
+            flow_conditions,
+            chord_ref=float(mapping.get("chord_ref", mapping.get("chordRef", 1.0))),
+            area_ref=float(mapping.get("area_ref", mapping.get("areaRef", 1.0))),
+            moment_center=(
+                float(
+                    mapping.get(
+                        "x_ref",
+                        mapping.get("xRef", STANDARD_MOMENT_REFERENCE[0]),
+                    )
+                ),
+                float(
+                    mapping.get(
+                        "y_ref",
+                        mapping.get("yRef", STANDARD_MOMENT_REFERENCE[1]),
+                    )
+                ),
+            ),
+        )
+    else:
+        raw = calculator(field, coords_vertex, flow_conditions)
     out: dict[str, float] = {}
     for key, value in dict(raw or {}).items():
         scalar = _finite_float(value)
@@ -442,7 +937,6 @@ def _solver_force_coefficients(
         aliases = {
             "cl": (f"{name}_cl", "cl"),
             "cd": (f"{name}_cd", "cd"),
-            "cm": (f"{name}_cmz", f"{name}_cm", "cmz", "cm"),
             "cdp": (f"{name}_cdp", "cdp"),
             "cdv": (f"{name}_cdv", "cdv"),
         }
@@ -452,6 +946,11 @@ def _solver_force_coefficients(
                 if value is not None:
                     candidate[target] = value
                     break
+        for key in (f"{name}_cmz", f"{name}_cm", "cmz", "cm"):
+            value = _finite_float(raw.get(key))
+            if value is not None:
+                candidate["cm"] = float(adflow_cmz_to_standard_cm(value))
+                break
     return normalize_force_coefficients(_comm_bcast(comm, candidate, root=0))
 
 
@@ -590,6 +1089,20 @@ def _budget_metric_record(
     return record
 
 
+def _read_solver_grid(path: str) -> dict[tuple[str, ...], np.ndarray]:
+    """Read CGNS structure and values, independent of its job-local filename."""
+    nodes = {}
+    with h5py.File(path, "r") as handle:
+        def read_node(name, node):
+            kind = "dataset" if isinstance(node, h5py.Dataset) else "group"
+            nodes[(kind, name)] = np.asarray(node[()] if kind == "dataset" else 0)
+            for attribute in node.attrs:
+                nodes[(kind, name, attribute)] = np.asarray(node.attrs[attribute])
+        read_node("", handle)
+        handle.visititems(read_node)
+    return nodes
+
+
 @dataclass
 class ADflowBackend:
     """Execute one clean projection request through ADflow when dependencies exist."""
@@ -607,6 +1120,9 @@ class ADflowBackend:
     _active_solver: Any = field(default=None, init=False, repr=False)
     _active_solver_key: str = field(default="", init=False, repr=False)
     _active_solver_grid_path: str = field(default="", init=False, repr=False)
+    _active_solver_grid: dict[tuple[str, ...], np.ndarray] | None = field(
+        default=None, init=False, repr=False,
+    )
 
     name = "adflow"
 
@@ -637,23 +1153,30 @@ class ADflowBackend:
         return self._aero_problem_factory()(**_aero_problem_kwargs(request))
 
     def _solver_key(
-        self,
-        cgns_basename: str,
-        cgns_path: str,
-        options: Mapping[str, Any],
+        self, options: Mapping[str, Any], fixed_lift_driver: str | None = None
     ) -> str:
         stable_options = {
             str(key): value
             for key, value in options.items()
             if str(key)
-            not in {"gridFile", "outputDirectory", "nCycles", "L2Convergence", "timeLimit"}
+            not in {
+                "gridFile",
+                "outputDirectory",
+                "nCycles",
+                "L2Convergence",
+                "timeLimit",
+                "useProgressGate",
+                "progressGateMinANKUpdates",
+                "progressGateMaxStartRatio",
+                "progressGateConfirmationANKUpdates",
+                "progressGateConfirmationMaxStartRatio",
+                "progressGateMaxStepRatio",
+                "progressGateMaxBestRatio",
+                "progressGateReboundOverrideStartRatio",
+            }
         }
         return json.dumps(
-            [
-                str(Path(cgns_path).resolve().parent),
-                cgns_geometry_key(cgns_basename),
-                _jsonable(stable_options),
-            ],
+            {"options": _jsonable(stable_options), "fixed_lift_driver": fixed_lift_driver},
             sort_keys=True,
             separators=(",", ":"),
         )
@@ -665,9 +1188,24 @@ class ADflowBackend:
         cgns_path: str,
         options: Mapping[str, Any],
         comm: Any,
+        fixed_lift_driver: str | None = None,
     ) -> tuple[Any, bool, float]:
-        key = self._solver_key(cgns_basename, cgns_path, options)
-        if self._active_solver is not None and self._active_solver_key == key:
+        # Fixed-lift controllers mutate options after construction. Do not carry
+        # those settings into a direct-AoA solve or another controller type.
+        key = self._solver_key(options, fixed_lift_driver)
+        grid = None
+        matches = False
+        if _comm_rank(comm) == 0:
+            grid = _read_solver_grid(cgns_path)
+            previous = self._active_solver_grid
+            matches = (
+                self._active_solver is not None and self._active_solver_key == key
+                and previous is not None and grid.keys() == previous.keys()
+                and all(grid[name].dtype == previous[name].dtype
+                        and np.array_equal(grid[name], previous[name]) for name in grid)
+            )
+        matches = _comm_bcast(comm, matches)
+        if matches:
             _set_runtime_solver_options(self._active_solver, options)
             return self._active_solver, True, 0.0
         if self._active_solver is not None:
@@ -682,7 +1220,19 @@ class ADflowBackend:
         self._active_solver = solver
         self._active_solver_key = key
         self._active_solver_grid_path = str(cgns_path)
+        self._active_solver_grid = grid
         return solver, False, ctor_wall_sec
+
+    def discard_active_solver(self) -> None:
+        """Drop the cached solver after a failed sparse-pretrain sample."""
+
+        previous_solver = self._active_solver
+        self._active_solver = None
+        self._active_solver_key = ""
+        self._active_solver_grid_path = ""
+        self._active_solver_grid = None
+        if previous_solver is not None:
+            del previous_solver
 
     def _execute_fixed_lift(
         self,
@@ -690,30 +1240,52 @@ class ADflowBackend:
         solver: Any,
         aero_problem: Any,
         fixed_lift: Any,
-    ) -> tuple[float, list[dict[str, Any]], dict[str, Any]]:
+    ) -> tuple[
+        float,
+        list[dict[str, Any]],
+        dict[str, Any],
+        list[dict[str, Any]],
+    ]:
+        if getattr(fixed_lift, "driver", "native_solvecl") == "surrogate_adapted":
+            return self._execute_surrogate_adapted_fixed_lift(
+                solver=solver,
+                aero_problem=aero_problem,
+                fixed_lift=fixed_lift,
+            )
         original_getter = solver.getConvergenceHistory
         total_time_limit_s = float(fixed_lift.total_time_limit_s)
         solver.setOption("timeLimit", total_time_limit_s)
+        solver.setOption(
+            "infChangeCorrectionType",
+            getattr(fixed_lift, "inf_change_correction_type", "offset"),
+        )
         solver.getConvergenceHistory = _history_getter_without_solver_type(
             solver,
             total_time_limit_s=total_time_limit_s,
         )
         t0 = time.perf_counter()
         try:
-            native_result = solver.solveCL(
-                aero_problem,
-                float(fixed_lift.target_cl),
-                alpha0=float(aero_problem.alpha),
-                CLalphaGuess=float(fixed_lift.cl_alpha_guess),
-                delta=float(fixed_lift.delta_alpha),
-                tol=float(fixed_lift.cl_tolerance),
-                autoReset=False,
-                maxIter=int(fixed_lift.max_aoa_solves),
-                relaxCLa=1.0,
-                relaxAlpha=1.0,
-                stopOnStall=True,
-                writeSolution=False,
-            )
+            if getattr(fixed_lift, "enforce_alpha_bounds", False):
+                native_result = _bounded_native_solve_cl(
+                    solver,
+                    aero_problem,
+                    fixed_lift,
+                )
+            else:
+                native_result = solver.solveCL(
+                    aero_problem,
+                    float(fixed_lift.target_cl),
+                    alpha0=float(aero_problem.alpha),
+                    CLalphaGuess=float(fixed_lift.cl_alpha_guess),
+                    delta=float(fixed_lift.delta_alpha),
+                    tol=float(fixed_lift.cl_tolerance),
+                    autoReset=False,
+                    maxIter=int(fixed_lift.max_aoa_solves),
+                    relaxCLa=1.0,
+                    relaxAlpha=1.0,
+                    stopOnStall=True,
+                    writeSolution=False,
+                )
         finally:
             solver.getConvergenceHistory = original_getter
             solver.setOption("timeLimit", -1.0)
@@ -736,10 +1308,26 @@ class ADflowBackend:
                 }
             )
         summary = {
-            "api": "ADFLOW.solveCL",
+            "api": (
+                "ADFLOW.solveCL.bounded"
+                if getattr(fixed_lift, "enforce_alpha_bounds", False)
+                else "ADFLOW.solveCL"
+            ),
             "target_cl": float(fixed_lift.target_cl),
             "cl_tolerance": float(fixed_lift.cl_tolerance),
             "max_aoa_solves": int(fixed_lift.max_aoa_solves),
+            "enforce_alpha_bounds": bool(
+                getattr(fixed_lift, "enforce_alpha_bounds", False)
+            ),
+            "alpha_bounds": [
+                float(getattr(fixed_lift, "min_alpha", float("-inf"))),
+                float(getattr(fixed_lift, "max_alpha", float("inf"))),
+            ],
+            "inf_change_correction_type": getattr(
+                fixed_lift,
+                "inf_change_correction_type",
+                "offset",
+            ),
             "total_time_limit_s": total_time_limit_s,
             "total_time_budget_exhausted": wall_sec >= total_time_limit_s,
             "flow_solve_calls": len(calls),
@@ -754,7 +1342,82 @@ class ADflowBackend:
                 if key != "history"
             },
         }
-        return wall_sec, calls, summary
+        return wall_sec, calls, summary, []
+
+    def _execute_surrogate_adapted_fixed_lift(
+        self,
+        *,
+        solver: Any,
+        aero_problem: Any,
+        fixed_lift: Any,
+    ) -> tuple[
+        float,
+        list[dict[str, Any]],
+        dict[str, Any],
+        list[dict[str, Any]],
+    ]:
+        total_time_limit_s = float(fixed_lift.total_time_limit_s)
+        solver.setOption("timeLimit", total_time_limit_s)
+        t0 = time.perf_counter()
+        _call_solver_once(solver, aero_problem)
+        wall_sec = float(time.perf_counter() - t0)
+        _, residuals = _residual_snapshot_mpi(solver, self._comm())
+        counters = _solver_counters(solver)
+        controller = _surrogate_adapted_controller_trace(solver)
+        trajectory_getter = getattr(solver, "getFixedLiftTrajectory", None)
+        if not callable(trajectory_getter):
+            raise ContractError(
+                "surrogate-adapted trajectory capture requires rebuilt ADFLOW "
+                "with getFixedLiftTrajectory()"
+            )
+        trajectory_states = [dict(value) for value in trajectory_getter()]
+        if len(trajectory_states) != int(controller["alpha_update_count"]):
+            raise ContractError(
+                "fixed-lift trajectory count does not match alpha_update_count"
+            )
+        trajectory_samples = []
+        for value in trajectory_states:
+            reference_totalr0 = float(value["reference_totalr0"])
+            residual_totalr = float(value["residual_totalr"])
+            trajectory_samples.append(
+                {
+                    "sample_index": int(value["sample_index"]),
+                    "reason": "alpha_update",
+                    "alpha": float(value["alpha"]),
+                    "cl": float(value["cl"]),
+                    "cd": float(value["cd"]),
+                    "cm": float(adflow_cmz_to_standard_cm(value["cmz"])),
+                    "converged": bool(value["converged"]),
+                    "residual_metadata": {
+                        "residual_totalr": residual_totalr,
+                        "reference_totalr0": reference_totalr0,
+                        "residual_ratio": residual_totalr / reference_totalr0,
+                    },
+                }
+            )
+        call = {
+            "cycle": 1,
+            "flow_call_wall_sec": wall_sec,
+            "start_totalr": float(residuals[0]),
+            "final_totalr": float(residuals[-1]),
+            **counters,
+        }
+        summary = {
+            "api": "ADFLOW.__call__",
+            "driver": "surrogate_adapted",
+            "target_cl": float(fixed_lift.target_cl),
+            "cl_tolerance": float(fixed_lift.cl_tolerance),
+            "total_time_limit_s": total_time_limit_s,
+            "total_time_budget_exhausted": wall_sec >= total_time_limit_s,
+            "flow_solve_calls": 1,
+            "alpha_update_count": int(controller["alpha_update_count"]),
+            "itertot_sum": int(counters["itertot"]),
+            "approx_total_its_sum": float(counters["approx_total_its"]),
+            "controller": controller,
+            "samples": trajectory_samples,
+            "calls": [call],
+        }
+        return wall_sec, [call], summary, trajectory_states
 
     def _request_solver_options(
         self, request: ProjectionRequest
@@ -778,7 +1441,9 @@ class ADflowBackend:
             options_version=request.case.solver_context.options_version,
             l2conv=request.case.solver_context.l2conv,
             cycles=option_cycles,
-            print_iterations=self.print_iterations,
+            print_iterations=(
+                self.print_iterations or _capture_solver_history(request)
+            ),
         )
         options["timeLimit"] = (
             -1.0
@@ -796,6 +1461,10 @@ class ADflowBackend:
             cgns_path=cgns_ref.path,
             options=options,
             comm=self._comm(),
+            fixed_lift_driver=(
+                request.case.solver_context.fixed_lift.driver
+                if request.case.solver_context.fixed_lift is not None else None
+            ),
         )
         del solver
         return {
@@ -838,6 +1507,7 @@ class ADflowBackend:
                     "final_totalr": float(series[-1]),
                     **_solver_counters(solver),
                     "flow_call_wall_sec": call_wall_sec,
+                    "convergence_history": _convergence_history_payload(solver),
                 }
             )
         return solver_wall_sec, cycle_residuals
@@ -851,12 +1521,14 @@ class ADflowBackend:
         residual_ratio_values: tuple[float, ...] = (),
         residual_budgets: tuple[int, ...] = (),
         solver_force: Mapping[str, Any] | None = None,
+        compute_force_from_field: bool = True,
     ) -> dict[str, Any]:
         metrics: dict[str, Any] = {}
         candidate_force = normalize_force_coefficients(solver_force)
         force_source = "adflow_evalFunctions"
         if (
             not candidate_force
+            and compute_force_from_field
             and post_field is not None
             and request.case.geometry.coords_vertex is not None
         ):
@@ -870,6 +1542,25 @@ class ADflowBackend:
             force_source = "post_field"
         if candidate_force:
             metrics["force_coefficients"] = candidate_force
+            mapping = request.case.solver_context.flow_conditions_dict
+            metrics["force_contract"] = {
+                "moment_reference": [
+                    float(
+                        mapping.get(
+                            "x_ref",
+                            mapping.get("xRef", STANDARD_MOMENT_REFERENCE[0]),
+                        )
+                    ),
+                    float(
+                        mapping.get(
+                            "y_ref",
+                            mapping.get("yRef", STANDARD_MOMENT_REFERENCE[1]),
+                        )
+                    ),
+                ],
+                "moment_sign_convention": STANDARD_MOMENT_SIGN_CONVENTION,
+                "adflow_native_cmz_sign_convention": ADFLOW_CMZ_SIGN_CONVENTION,
+            }
         if request.case.ground_truth.force_coefficients:
             reference_force = normalize_force_coefficients(
                 request.case.ground_truth.force_coefficients
@@ -919,6 +1610,13 @@ class ADflowBackend:
         stage, cgns_ref, adflow_options = self._request_solver_options(request)
         budgets = _cycle_budgets(stage)
         thresholds = _thresholds(stage)
+        sparse_metadata = request.case.solver_context.metadata
+        sparse_pretrain = bool(sparse_metadata.get("sparse_pretrain", False))
+        sparse_discard_above = sparse_metadata.get(
+            "sparse_pretrain_discard_above"
+        )
+        if sparse_discard_above is not None:
+            sparse_discard_above = float(sparse_discard_above)
         fixed_lift = request.case.solver_context.fixed_lift
         output_root = Path(request.output_dir)
         output_root.mkdir(parents=True, exist_ok=True)
@@ -930,7 +1628,7 @@ class ADflowBackend:
             budgets = (max(budgets),)
             thresholds = (thresholds[-1],)
         if fixed_lift is not None and solver_preset != SolverPreset.PROD:
-            raise ContractError("native solveCL resume requires resume_mode=ank_nk")
+            raise ContractError("fixed-lift resume requires resume_mode=ank_nk")
         state_injector = self._state_injector()
         state_extractor = self._state_extractor()
         if solver_preset != SolverPreset.NONE and state_injector is None:
@@ -949,8 +1647,14 @@ class ADflowBackend:
             cgns_path=cgns_ref.path,
             options=adflow_options,
             comm=comm,
+            fixed_lift_driver=fixed_lift.driver if fixed_lift is not None else None,
         )
         phase_timing["solver_ctor_wall_sec"] = float(solver_ctor_wall_sec)
+        if (
+            fixed_lift is not None
+            and fixed_lift.driver == "surrogate_adapted"
+        ):
+            solver.setOption("useInexactNKFixedLift", False)
         t_phase = time.perf_counter()
         aero_problem = self._build_aero_problem(request)
         phase_timing["aero_problem_ctor_wall_sec"] = float(time.perf_counter() - t_phase)
@@ -959,7 +1663,8 @@ class ADflowBackend:
         phase_timing["set_aero_problem_wall_sec"] = float(time.perf_counter() - t_phase)
 
         inject_metadata: dict[str, Any] = {}
-        if state_injector is not None:
+        use_uniform_initialization = _use_default_uniform_initialization(request)
+        if state_injector is not None and not use_uniform_initialization:
             t_phase = time.perf_counter()
             inject_metadata = _call_state_injector(
                 state_injector,
@@ -969,8 +1674,31 @@ class ADflowBackend:
                 comm=comm,
             )
             phase_timing["state_injection_wall_sec"] = float(time.perf_counter() - t_phase)
+        elif use_uniform_initialization:
+            inject_metadata = {
+                "strategy": "adflow_default_uniform",
+                "state_injection_skipped": True,
+            }
+            phase_timing["state_injection_wall_sec"] = 0.0
         else:
             phase_timing["state_injection_wall_sec"] = 0.0
+        if (
+            fixed_lift is not None
+            and fixed_lift.driver == "surrogate_adapted"
+        ):
+            controller_options = _surrogate_adapted_fixed_lift_options(
+                fixed_lift
+            )
+            for name, value in controller_options.items():
+                solver.setOption(name, value)
+            adflow_options.update(controller_options)
+        # gridFile is immutable in ADflow. The new job's complete CGNS structure
+        # was compared above; validate the retained solver against its original file.
+        effective_options = _effective_adflow_options(
+            solver,
+            {**adflow_options, "gridFile": self._active_solver_grid_path},
+            comm,
+        )
 
         residual_values: list[float] = []
         residual_ratio_values: list[float] = []
@@ -988,6 +1716,9 @@ class ADflowBackend:
         post_field = None
         solver_force: dict[str, float] = {}
         fixed_lift_result: dict[str, Any] = {}
+        fixed_lift_state_samples: list[dict[str, Any]] = []
+        fixed_lift_sample_fields: list[np.ndarray] = []
+        sparse_pretrain_discarded = False
         for index, budget in enumerate(budgets):
             delta = int(budget) - cumulative
             if delta < 0:
@@ -1007,6 +1738,7 @@ class ADflowBackend:
                         delta_solver_wall_sec,
                         delta_cycle_residuals,
                         fixed_lift_result,
+                        fixed_lift_state_samples,
                     ) = self._execute_fixed_lift(
                         solver=solver,
                         aero_problem=aero_problem,
@@ -1020,6 +1752,12 @@ class ADflowBackend:
             cumulative = int(budget)
             if solver_preset == SolverPreset.NONE:
                 continue
+            if bool(getattr(aero_problem, "fatalFail", False)):
+                # A fatal grid/solver failure has no usable residual or field.
+                # Return the explicit failed outcome below instead of normalizing
+                # a zero reference residual or extracting an invalid solution.
+                stopped_at_budget = cumulative
+                break
             residual_snapshot, series = _residual_snapshot_mpi(solver, comm)
             if reference_totalr0 is None:
                 reference_totalr0 = float(
@@ -1030,19 +1768,45 @@ class ADflowBackend:
             if reference_totalr0 is not None:
                 residual_ratio_values.append(current_totalr / reference_totalr0)
             budget_values.append(cumulative)
-            t_diagnostic = time.perf_counter()
-            t_snapshot = time.perf_counter()
-            post_field = _extract_field(
-                state_extractor,
-                solver=solver,
-                request=request,
-                aero_problem=aero_problem,
-                comm=comm,
+            threshold = thresholds[index] if index < len(thresholds) else None
+            threshold_series = (
+                residual_ratio_values
+                if reference_totalr0 is not None
+                else residual_values
             )
-            state_extraction_wall_sec += float(time.perf_counter() - t_snapshot)
-            t_snapshot = time.perf_counter()
-            solver_force = _solver_force_coefficients(solver, aero_problem, comm)
-            force_evaluation_wall_sec += float(time.perf_counter() - t_snapshot)
+            threshold_reached = bool(
+                threshold is not None
+                and threshold_series
+                and threshold_series[-1] <= threshold
+            )
+            sparse_pretrain_discarded = bool(
+                sparse_pretrain
+                and sparse_discard_above is not None
+                and index < len(budgets) - 1
+                and residual_ratio_values
+                and residual_ratio_values[-1] > sparse_discard_above
+            )
+            t_diagnostic = time.perf_counter()
+            if not sparse_pretrain or threshold_reached:
+                t_snapshot = time.perf_counter()
+                post_field = _extract_field(
+                    state_extractor,
+                    solver=solver,
+                    request=request,
+                    aero_problem=aero_problem,
+                    comm=comm,
+                )
+                state_extraction_wall_sec += float(
+                    time.perf_counter() - t_snapshot
+                )
+            if not sparse_pretrain:
+                t_snapshot = time.perf_counter()
+                solver_force = _solver_force_coefficients(
+                    solver, aero_problem, comm
+                )
+                force_evaluation_wall_sec += float(
+                    time.perf_counter() - t_snapshot
+                )
             snapshot_metrics = self._stage_metrics(
                 request=request,
                 post_field=post_field,
@@ -1052,6 +1816,7 @@ class ADflowBackend:
                 else (),
                 residual_budgets=(cumulative,),
                 solver_force=solver_force,
+                compute_force_from_field=not sparse_pretrain,
             )
             diagnostic_wall_sec = float(time.perf_counter() - t_diagnostic)
             budget_diagnostic_wall_sec += diagnostic_wall_sec
@@ -1069,9 +1834,7 @@ class ADflowBackend:
                     diagnostic_wall_sec=diagnostic_wall_sec,
                 )
             )
-            threshold = thresholds[index] if index < len(thresholds) else None
-            threshold_series = residual_ratio_values if reference_totalr0 is not None else residual_values
-            if threshold is not None and threshold_series and threshold_series[-1] <= threshold:
+            if threshold_reached or sparse_pretrain_discarded:
                 stopped_at_budget = cumulative
                 break
 
@@ -1089,6 +1852,24 @@ class ADflowBackend:
             t_phase = time.perf_counter()
             solver_force = _solver_force_coefficients(solver, aero_problem, comm)
             force_evaluation_wall_sec += float(time.perf_counter() - t_phase)
+        if fixed_lift_state_samples:
+            if self.state_adapter is None:
+                raise ContractError(
+                    "fixed-lift trajectory fields require ADflowStateAdapter"
+                )
+            for sample in fixed_lift_state_samples:
+                t_snapshot = time.perf_counter()
+                fixed_lift_sample_fields.append(
+                    self.state_adapter.extract_states(
+                        states=sample["states"],
+                        solver=solver,
+                        case=request.case,
+                        comm=comm,
+                    )
+                )
+                state_extraction_wall_sec += float(
+                    time.perf_counter() - t_snapshot
+                )
         phase_timing["state_extraction_wall_sec"] = float(state_extraction_wall_sec)
         phase_timing["force_evaluation_wall_sec"] = float(force_evaluation_wall_sec)
         phase_timing["budget_diagnostic_wall_sec"] = float(budget_diagnostic_wall_sec)
@@ -1103,6 +1884,29 @@ class ADflowBackend:
         else:
             phase_timing["post_field_write_wall_sec"] = 0.0
         t_phase = time.perf_counter()
+        trajectory_samples = list(fixed_lift_result.get("samples") or ())
+        for sample, field_value in zip(
+            trajectory_samples,
+            fixed_lift_sample_fields,
+            strict=True,
+        ):
+            sample_index = int(sample["sample_index"])
+            sample_path = (
+                stage_dir
+                / "fixed_lift_samples"
+                / f"sample_{sample_index:03d}.npy"
+            )
+            if rank == 0:
+                _write_field(sample_path, field_value)
+            path_text = str(sample_path)
+            sample["field_path"] = path_text
+            output_paths[f"fixed_lift_sample_{sample_index:03d}"] = path_text
+        if fixed_lift_result:
+            fixed_lift_result["samples"] = trajectory_samples
+        phase_timing["fixed_lift_sample_write_wall_sec"] = float(
+            time.perf_counter() - t_phase
+        )
+        t_phase = time.perf_counter()
         _comm_barrier(comm)
         phase_timing["post_field_barrier_wall_sec"] = float(time.perf_counter() - t_phase)
 
@@ -1114,10 +1918,15 @@ class ADflowBackend:
             residual_ratio_values=tuple(residual_ratio_values),
             residual_budgets=tuple(budget_values),
             solver_force=solver_force,
+            compute_force_from_field=not sparse_pretrain,
+        )
+        final_force = normalize_force_coefficients(
+            metrics.get("force_coefficients")
         )
         verified_residual_l2 = None
         verified_l2_ratio = None
-        if solver_preset != SolverPreset.NONE:
+        if (solver_preset != SolverPreset.NONE and not sparse_pretrain
+                and not bool(getattr(aero_problem, "fatalFail", False))):
             verified_residual_l2 = _verified_residual_l2(solver, aero_problem, comm)
             if reference_totalr0 is not None:
                 verified_l2_ratio = float(verified_residual_l2 / reference_totalr0)
@@ -1159,17 +1968,27 @@ class ADflowBackend:
             and math.isfinite(solver_l2_ratio)
             and solver_l2_ratio <= request.case.solver_context.l2conv
         )
+        progress_gate = _progress_gate_payload(solver)
         cl_error = None
         cl_converged = True
         if fixed_lift is not None:
-            cl_error = float(solver_force["cl"] - fixed_lift.target_cl)
-            cl_converged = abs(cl_error) <= fixed_lift.cl_tolerance
+            final_cl = final_force.get("cl")
+            cl_converged = final_cl is not None
+            if final_cl is not None:
+                cl_error = float(final_cl - fixed_lift.target_cl)
+                cl_converged = abs(cl_error) <= fixed_lift.cl_tolerance
         if solver_preset == SolverPreset.NONE:
             termination = "not_run"
         elif bool(getattr(aero_problem, "fatalFail", False)):
             termination = "fatal_solver_failure"
+        elif fixed_lift is not None and "cl" not in final_force:
+            termination = "fixed_lift_force_unavailable"
+        elif sparse_pretrain_discarded:
+            termination = "sparse_pretrain_discarded"
         elif residual_converged and cl_converged:
             termination = "converged"
+        elif progress_gate.get("triggered", False):
+            termination = "progress_gate_triggered"
         elif fixed_lift_result.get("total_time_budget_exhausted", False):
             termination = "total_time_budget_exhausted"
         elif (
@@ -1213,13 +2032,61 @@ class ADflowBackend:
             "verified_residual_l2": verified_residual_l2,
             "verified_l2_ratio": verified_l2_ratio,
             "solver_l2_ratio": solver_l2_ratio,
+            "progress_gate": progress_gate,
             "termination": termination,
         }
+        if cycle_residuals:
+            metrics["adflow_convergence_history"] = {
+                "schema_version": ADFLOW_CONVERGENCE_HISTORY_SCHEMA,
+                "calls": [
+                    {
+                        "call": index,
+                        "requested_work": int(item["cycle"]),
+                        "approx_total_its": float(item["approx_total_its"]),
+                        "flow_call_wall_sec": float(item["flow_call_wall_sec"]),
+                        "history": item.get("convergence_history", {}),
+                    }
+                    for index, item in enumerate(cycle_residuals, start=1)
+                ],
+            }
         if fixed_lift_result:
+            if post_field is not None:
+                final_residual = (
+                    verified_residual_l2
+                    if verified_residual_l2 is not None
+                    else final_solver_l2
+                )
+                final_ratio = (
+                    verified_l2_ratio
+                    if verified_l2_ratio is not None
+                    else solver_l2_ratio
+                )
+                final_sample_index = len(fixed_lift_result.get("samples") or ())
+                fixed_lift_result.setdefault("samples", []).append(
+                    {
+                        "sample_index": final_sample_index,
+                        "reason": "final_state",
+                        "alpha": float(aero_problem.alpha),
+                        "cl": final_force.get("cl"),
+                        "cd": final_force.get("cd"),
+                        "cm": final_force.get("cm"),
+                        "converged": residual_converged,
+                        "residual_metadata": {
+                            "residual_totalr": final_residual,
+                            "reference_totalr0": reference_totalr0,
+                            "residual_ratio": final_ratio,
+                        },
+                        "field_path": output_paths["post_field"],
+                    }
+                )
+                fixed_lift_result["final_sample_index"] = final_sample_index
+            fixed_lift_result["sample_count"] = len(
+                fixed_lift_result.get("samples") or ()
+            )
             metrics["fixed_lift"] = {
                 **fixed_lift_result,
                 "final_alpha": float(aero_problem.alpha),
-                "final_cl": float(solver_force["cl"]),
+                "final_cl": final_force.get("cl"),
                 "cl_error": cl_error,
                 "target_cl_converged": cl_converged,
             }
@@ -1255,6 +2122,7 @@ class ADflowBackend:
             solver_options={
                 "adflow": adflow_options,
                 "stage": stage.to_dict(),
+                "effective_adflow": effective_options,
             },
             timing={
                 "solver_wall_sec": solver_wall_sec,
@@ -1278,10 +2146,12 @@ class ADflowBackend:
                 "verified_residual_l2": verified_residual_l2,
                 "verified_l2_ratio": verified_l2_ratio,
                 "solver_l2_ratio": solver_l2_ratio,
+                "progress_gate": progress_gate,
                 "nk_residual_contract": nk_residual,
                 "solver_geometry_key": cgns_geometry_key(cgns_ref.basename),
                 "solver_grid_path": self._active_solver_grid_path,
                 "solver_reused": bool(solver_reused),
+                "effective_adflow_options": effective_options,
                 "mpi": {
                     "rank": rank,
                     "size": size,

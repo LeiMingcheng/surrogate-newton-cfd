@@ -45,6 +45,12 @@ for record in "${locked_commits[@]}"; do
     fi
 done
 
+adflow_patch="$repo_root/deployment/container/config/adflow-recovery.patch"
+if ! git -C "$stack_dir/adflow" apply --reverse --check "$adflow_patch" 2>/dev/null; then
+    git -C "$stack_dir/adflow" apply --check "$adflow_patch"
+    git -C "$stack_dir/adflow" apply "$adflow_patch"
+fi
+
 render_config() {
     input=$1
     output=$2

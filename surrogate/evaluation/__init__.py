@@ -8,11 +8,13 @@ from surrogate.evaluation.options import build_validation_options_from_config
 from surrogate.evaluation.physics import (
     ForceMetricsConfig,
     ResidualMetricsConfig,
+    TORCH_RECOVERY_ENDPOINT_SCHEMA,
     compute_force_coefficients_from_fields,
     compute_force_metrics,
     compute_residual_batch_evaluation,
     compute_residual_batch_metrics,
     compute_residual_pair_metrics,
+    compute_recovery_endpoint_metrics,
 )
 from surrogate.evaluation.runners import (
     ValidationOptions,
@@ -43,6 +45,7 @@ __all__ = [
     "FSBValidationRunner",
     "ForceMetricsConfig",
     "ResidualMetricsConfig",
+    "TORCH_RECOVERY_ENDPOINT_SCHEMA",
     "ValidationOptions",
     "ValidationResult",
     "build_validation_options_from_config",
@@ -54,6 +57,7 @@ __all__ = [
     "compute_residual_batch_evaluation",
     "compute_residual_batch_metrics",
     "compute_residual_pair_metrics",
+    "compute_recovery_endpoint_metrics",
     "evaluate_prediction_batches",
     "load_evaluation_report",
     "save_benchmark_summary",

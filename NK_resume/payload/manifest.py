@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable, Mapping
 
 from ..exceptions import ContractError
 from ..plans import ResumePlan
@@ -105,3 +105,46 @@ def load_manifest_dict(path: str | Path) -> dict[str, Any]:
     if not isinstance(jobs, list) or not jobs:
         raise ContractError("Manifest JSON must contain at least one job")
     return payload
+
+
+def merge_manifests(
+    manifest_paths: Iterable[str | Path],
+    output_path: str | Path,
+    *,
+    metadata: Mapping[str, Any] | None = None,
+) -> str:
+    """Merge compatible manifests without loading any case payload arrays."""
+
+    paths = tuple(Path(path) for path in manifest_paths)
+    if not paths:
+        raise ContractError("merge_manifests requires at least one manifest")
+    manifests = tuple(load_manifest_dict(path) for path in paths)
+    plan = manifests[0].get("plan")
+    jobs: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+    for path, manifest in zip(paths, manifests):
+        if manifest.get("plan") != plan:
+            raise ContractError(f"Manifest plan does not match first manifest: {path}")
+        for raw_job in manifest["jobs"]:
+            job = dict(raw_job)
+            key = (str(job.get("case_id", "")), str(job.get("state_name", "")))
+            if not all(key):
+                raise ContractError(f"Manifest job has no case/state identity: {path}")
+            if key in seen:
+                raise ContractError(f"Duplicate manifest case/state pair: {key}")
+            seen.add(key)
+            jobs.append(job)
+    target = _output_file(str(output_path), name="output_path")
+    _write_json_atomic(
+        target,
+        {
+            "schema_version": MANIFEST_SCHEMA,
+            "plan": plan,
+            "jobs": jobs,
+            "metadata": {
+                **_metadata(dict(metadata or {})),
+                "source_manifests": [str(path) for path in paths],
+            },
+        },
+    )
+    return str(target)

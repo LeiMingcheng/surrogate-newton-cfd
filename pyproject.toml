@@ -47,6 +47,7 @@ dev = [
 surrogate-newton = "surrogate.scripts.main:main"
 surrogate-serving = "surrogate.serving.cli:main"
 nk-resume = "NK_resume.cli:main"
+surrogate-newton-airfoil = "surrogate.nk_resume.paper_airfoil:main"
 surrogate-newton-opt = "optimization.cli:main"
 surrogate-newton-demo = "demo.server:main"
 

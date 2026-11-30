@@ -7,20 +7,31 @@ import json
 import os
 from pathlib import Path
 import time
+import traceback
 from typing import Any, Mapping
 
 from ..exceptions import ContractError
+from ..geometry import cgns_geometry_key
 from ..payload import load_manifest_dict, resume_case_from_payload
-from ..plans import resume_plan_from_dict
+from ..plans import plan_with_runtime_work_override, resume_plan_from_dict
 from .adflow import ADflowBackend
 from .adflow_runtime import ensure_adflow_runtime_on_path
-from .backend import ProjectionRequest, ProjectionResult
+from .backend import (
+    ProjectionRequest,
+    ProjectionResult,
+    ProjectionStageResult,
+    write_projection_result,
+)
 from .service import ReplayService
 from .state import ADflowStateAdapter
 
 
 _MODULE_START = time.perf_counter()
 _MODULE_START_UNIX_SEC = time.time()
+
+
+class SparseGeometryRejectedError(RuntimeError):
+    """A sparse-pretrain geometry already failed solver construction."""
 
 
 def _mpi_comm() -> Any:
@@ -152,6 +163,40 @@ def _job_original_index(job: Any, local_index: int) -> int:
     return int(value)
 
 
+def _failed_sparse_pretrain_result(
+    *,
+    case: Any,
+    job: Any,
+    error: Exception,
+    job_wall_sec: float,
+) -> ProjectionResult:
+    """Represent an expected rejected online sample without aborting its MPI pool."""
+
+    failure = {
+        "failure_type": type(error).__name__,
+        "failure_message": str(error),
+        "failure_traceback": "".join(
+            traceback.format_exception(type(error), error, error.__traceback__)
+        ),
+    }
+    stage = ProjectionStageResult(
+        name="final",
+        source_state=case.prediction.state_name,
+        status="failed",
+        timing={"wall_sec": float(job_wall_sec)},
+        metadata=failure,
+    )
+    result = ProjectionResult(
+        case_id=case.case_id,
+        stages=(stage,),
+        status="failed",
+        result_path=job.result_path,
+        metadata={"sparse_pretrain_rejection": True, **failure},
+    )
+    write_projection_result(result, job.result_path)
+    return result
+
+
 def execute_manifest(
     *,
     manifest_path: str | Path,
@@ -216,27 +261,73 @@ def execute_manifest(
     batch_start_unix_sec = float(time.time())
     jobs: list[dict[str, Any]] = []
     result_paths_by_index: dict[int, str] = {}
+    rejected_geometry_errors: dict[str, str] = {}
     for local_index, job in enumerate(replay_plan.jobs):
         job_t0 = time.perf_counter()
         case = resume_case_from_payload(job.payload_path)
-        result: ProjectionResult = backend.project(
-            ProjectionRequest(
-                case=case,
-                plan=plan,
-                output_dir=job.output_dir,
-                metadata={
-                    "manifest_path": str(manifest_path),
-                    "manifest_job": job.to_dict(),
-                    "result_path": job.result_path,
-                    "mpi_pool": {
-                        "pool_id": int(pool_id),
-                        "pool_rank": int(rank),
-                        "pool_count": int(pool_count),
-                        "ranks_per_case": int(ranks_per_case),
-                    },
-                },
-            )
+        job_plan = plan_with_runtime_work_override(
+            plan,
+            state_name=job.state_name,
+            job_metadata=job.metadata,
         )
+        sparse_pretrain = bool(
+            case.solver_context.metadata.get("sparse_pretrain", False)
+        )
+        geometry_key = cgns_geometry_key(case.solver_context.cgns_basename)
+        if sparse_pretrain and geometry_key in rejected_geometry_errors:
+            error = SparseGeometryRejectedError(
+                f"Skipped after geometry-level solver failure: "
+                f"{rejected_geometry_errors[geometry_key]}"
+            )
+            if rank == 0:
+                result = _failed_sparse_pretrain_result(
+                    case=case,
+                    job=job,
+                    error=error,
+                    job_wall_sec=float(time.perf_counter() - job_t0),
+                )
+            else:
+                result = None
+            result = _comm_bcast(comm, result, root=0)
+        else:
+            try:
+                result = backend.project(
+                    ProjectionRequest(
+                        case=case,
+                        plan=job_plan,
+                        output_dir=job.output_dir,
+                        metadata={
+                            "manifest_path": str(manifest_path),
+                            "manifest_job": job.to_dict(),
+                            "result_path": job.result_path,
+                            "mpi_pool": {
+                                "pool_id": int(pool_id),
+                                "pool_rank": int(rank),
+                                "pool_count": int(pool_count),
+                                "ranks_per_case": int(ranks_per_case),
+                            },
+                        },
+                    )
+                )
+            except Exception as error:
+                if not sparse_pretrain:
+                    raise
+                backend.discard_active_solver()
+                geometry_mapping_failed = isinstance(error, ContractError) and (
+                    "Unable to map local ADflow cell centers" in str(error)
+                )
+                if isinstance(error, ZeroDivisionError) or geometry_mapping_failed:
+                    rejected_geometry_errors[geometry_key] = str(error)
+                if rank == 0:
+                    result = _failed_sparse_pretrain_result(
+                        case=case,
+                        job=job,
+                        error=error,
+                        job_wall_sec=float(time.perf_counter() - job_t0),
+                    )
+                else:
+                    result = None
+                result = _comm_bcast(comm, result, root=0)
         original_index = _job_original_index(job, local_index)
         if rank == 0:
             result_paths_by_index[int(original_index)] = str(result.result_path)

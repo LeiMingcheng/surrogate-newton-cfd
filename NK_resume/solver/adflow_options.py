@@ -95,10 +95,22 @@ def _base_adflow_options(request: ADflowOptionRequest) -> dict[str, Any]:
         "dissContMagnitude": 2.0,
         "dissContMidpoint": 20.0,
         "dissContSharpness": 3.0,
+        "useProgressGate": False,
+        "progressGateMinANKUpdates": 5,
+        "progressGateMaxStartRatio": 0.30,
+        "progressGateConfirmationANKUpdates": 0,
+        "progressGateConfirmationMaxStartRatio": 0.30,
+        "progressGateMaxStepRatio": 1.25,
+        "progressGateMaxBestRatio": 1.25,
+        "progressGateReboundOverrideStartRatio": 0.01,
         "L2Convergence": request.l2conv,
         "L2ConvergenceCoarse": 1.0e-2,
         "nCycles": max(1, request.cycles),
-        "monitorvariables": ["resrho", "cl", "cd", "cmz"],
+        "monitorvariables": (
+            ["resrho", "cl", "cd", "cmz", "cpu"]
+            if request.print_iterations
+            else ["resrho", "cl", "cd", "cmz"]
+        ),
         "surfacevariables": ["cp", "cf", "mach"],
         "writeSurfaceSolution": False,
         "writeVolumeSolution": False,
@@ -215,7 +227,7 @@ def build_adflow_options_for_stage(
 ) -> dict[str, Any]:
     """Build ADflow options for one NK_resume stage."""
 
-    return build_adflow_options(
+    options = build_adflow_options(
         ADflowOptionRequest(
             cgns_path=cgns_path,
             output_dir=output_dir,
@@ -233,3 +245,29 @@ def build_adflow_options_for_stage(
             },
         )
     )
+    progress_gate = stage.work.metadata.get("progress_gate")
+    if progress_gate is None:
+        return options
+    if not isinstance(progress_gate, Mapping):
+        raise ContractError("progress_gate metadata must be a mapping")
+    options.update(
+        {
+            "useProgressGate": True,
+            "progressGateMinANKUpdates": int(progress_gate["min_ank_updates"]),
+            "progressGateMaxStartRatio": float(
+                progress_gate["max_start_ratio"]
+            ),
+            "progressGateConfirmationANKUpdates": int(
+                progress_gate["confirmation_ank_updates"]
+            ),
+            "progressGateConfirmationMaxStartRatio": float(
+                progress_gate["confirmation_max_start_ratio"]
+            ),
+            "progressGateMaxStepRatio": float(progress_gate["max_step_ratio"]),
+            "progressGateMaxBestRatio": float(progress_gate["max_best_ratio"]),
+            "progressGateReboundOverrideStartRatio": float(
+                progress_gate["rebound_override_start_ratio"]
+            ),
+        }
+    )
+    return options

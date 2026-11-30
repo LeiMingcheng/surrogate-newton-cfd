@@ -158,6 +158,8 @@ RUN mkdir -p \
         /opt/solver-export/cgnsutilities/cgnsutilities/libcgns_utils.so \
     && cp /opt/solver-stack/pyhyp/pyhyp/hyp.so /opt/solver-export/pyhyp/pyhyp/hyp.so \
     && cp /opt/solver-stack/adflow/adflow/libadflow.so /opt/solver-export/adflow/adflow/libadflow.so \
+    && cp /opt/solver-stack/adflow/adflow/pyADflow.py /opt/solver-export/adflow/adflow/pyADflow.py \
+    && cp /opt/solver-stack/adflow/src/f2py/adflow.pyf /opt/solver-export/adflow/src/f2py/adflow.pyf \
     && git -C /opt/solver-stack/cgnsutilities rev-parse HEAD \
         > /opt/solver-export/cgnsutilities/.surrogate-newton-revision \
     && git -C /opt/solver-stack/pyhyp rev-parse HEAD > /opt/solver-export/pyhyp/.surrogate-newton-revision \

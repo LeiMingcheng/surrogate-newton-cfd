@@ -14,7 +14,8 @@ from typing import Any, Mapping
 
 from ..exceptions import ContractError
 from ..geometry import cgns_geometry_key
-from ..payload import load_manifest_dict
+from ..payload import load_manifest_dict, resume_case_from_payload
+from .backend import ProjectionResult, ProjectionStageResult, write_projection_result
 from .mpi_env import (
     build_mpi_env,
     inject_mpi_runtime_env_args,
@@ -75,7 +76,9 @@ def _split_manifest_payloads(manifest: Mapping[str, Any], pool_count: int) -> li
             raise ContractError("Manifest jobs must be objects")
         cloned = {str(k): v for k, v in dict(job).items()}
         metadata = dict(cloned.get("metadata") or {})
-        metadata["original_job_index"] = int(index)
+        metadata["original_job_index"] = int(
+            metadata.get("original_job_index", index)
+        )
         cloned["metadata"] = metadata
         indexed_jobs.append(cloned)
 
@@ -197,6 +200,68 @@ def _validate_resident_results(
     return tuple(validated)
 
 
+def _valid_result_path(job: Mapping[str, Any]) -> str | None:
+    expected_path = Path(str(job["result_path"])).resolve()
+    if not expected_path.is_file():
+        return None
+    try:
+        payload = json.loads(expected_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError:
+        return None
+    if str(payload.get("case_id") or "") != str(job["case_id"]):
+        raise ContractError(
+            "Warm-pool result case_id differs from the manifest: "
+            f"expected={job['case_id']}, actual={payload.get('case_id')}, "
+            f"path={expected_path}"
+        )
+    return str(expected_path)
+
+
+def _collect_valid_result_paths(jobs: list[dict[str, Any]]) -> dict[int, str]:
+    result_paths: dict[int, str] = {}
+    for index, job in enumerate(jobs):
+        path = _valid_result_path(job)
+        if path is not None:
+            result_paths[int(index)] = path
+    return result_paths
+
+
+def _write_sparse_pool_failure(
+    job: Mapping[str, Any],
+    *,
+    attempt_count: int,
+    reason: str,
+) -> str:
+    payload = dict(job.get("payload") or {})
+    case = resume_case_from_payload(str(payload["path"]))
+    if not bool(case.solver_context.metadata.get("sparse_pretrain", False)):
+        raise ContractError(
+            f"Cannot convert non-sparse job {job.get('case_id')} to a failed sample"
+        )
+    failure = {
+        "failure_type": "WarmPoolRetryExhausted",
+        "failure_message": str(reason),
+        "warm_pool_attempt_count": int(attempt_count),
+    }
+    stage = ProjectionStageResult(
+        name=str(job.get("state_name") or "final"),
+        source_state=case.prediction.state_name,
+        status="failed",
+        timing={"wall_sec": 0.0},
+        metadata=failure,
+    )
+    result_path = str(job["result_path"])
+    result = ProjectionResult(
+        case_id=str(job["case_id"]),
+        stages=(stage,),
+        status="failed",
+        result_path=result_path,
+        metadata={"sparse_pretrain_rejection": True, **failure},
+    )
+    write_projection_result(result, result_path)
+    return str(Path(result_path).resolve())
+
+
 def _terminate_process_group(proc: subprocess.Popen[Any]) -> None:
     if proc.poll() is not None:
         return
@@ -255,9 +320,12 @@ class ResidentWarmPoolController:
         submit_timeout_sec: float = 60.0,
         request_wait_timeout_sec: float = 7200.0,
         injection_strategy: str = "restart_info",
+        max_requests_per_worker: int = 7,
     ) -> None:
         if int(ranks_per_case) <= 0 or int(pool_count) <= 0:
             raise ContractError("Resident pool ranks and pool_count must be positive")
+        if int(max_requests_per_worker) <= 0:
+            raise ContractError("max_requests_per_worker must be positive")
         self.ranks_per_case = int(ranks_per_case)
         self.pool_count = int(pool_count)
         self.mpi_launcher = str(mpi_launcher)
@@ -267,12 +335,14 @@ class ResidentWarmPoolController:
         self.submit_timeout_sec = float(submit_timeout_sec)
         self.request_wait_timeout_sec = float(request_wait_timeout_sec)
         self.injection_strategy = str(injection_strategy)
+        self.max_requests_per_worker = int(max_requests_per_worker)
         self._entries: list[dict[str, Any]] = []
         self._lock = threading.Lock()
         self._launched = False
         self._launch_count = 0
         self._submit_count = 0
         self._prepare_count = 0
+        self._worker_request_count = 0
         self._ready_wait_sec = 0.0
         self._ready_unix_sec: float | None = None
         self._poisoned = False
@@ -370,7 +440,7 @@ class ResidentWarmPoolController:
                     "--injection-strategy",
                     self.injection_strategy,
                 ]
-                log_handle = log_path.open("w", encoding="utf-8")
+                log_handle = log_path.open("a", encoding="utf-8")
                 proc = subprocess.Popen(
                     command,
                     stdout=log_handle,
@@ -404,7 +474,50 @@ class ResidentWarmPoolController:
         self._ready_wait_sec = float(time.perf_counter() - launch_t0)
         self._ready_unix_sec = float(time.time())
         self._launch_count += 1
+        self._worker_request_count = 0
         self._launched = True
+
+    def _shutdown_workers(self) -> None:
+        if not self._launched:
+            return
+        submit_id = f"shutdown_{int(time.time() * 1_000_000)}"
+        for entry in self._entries:
+            done_path = Path(entry["done_path"])
+            if done_path.exists():
+                done_path.unlink()
+            _write_json_atomic(
+                Path(entry["request_path"]),
+                {
+                    "type": "shutdown",
+                    "submit_id": submit_id,
+                },
+            )
+        deadline = time.perf_counter() + min(30.0, self.submit_timeout_sec)
+        for entry in self._entries:
+            remaining = max(0.0, deadline - time.perf_counter())
+            try:
+                self._wait_for_done(
+                    entry,
+                    submit_id=submit_id,
+                    timeout_sec=remaining,
+                )
+                entry["proc"].wait(timeout=max(0.0, remaining))
+            except (RuntimeError, TimeoutError, subprocess.TimeoutExpired):
+                _terminate_process_group(entry["proc"])
+            entry["log_handle"].close()
+        self._entries.clear()
+        self._launched = False
+        self._worker_request_count = 0
+        self._poisoned = False
+
+    def _recycle_workers_if_due(self) -> bool:
+        if (
+            not self._launched
+            or self._worker_request_count < self.max_requests_per_worker
+        ):
+            return False
+        self._shutdown_workers()
+        return True
 
     def _submit(
         self,
@@ -444,6 +557,24 @@ class ResidentWarmPoolController:
                 "pool_count": self.pool_count,
             }
 
+    def lifecycle_metadata(self) -> dict[str, Any]:
+        """Return auditable counters for the current resident controller lifetime."""
+
+        with self._lock:
+            return {
+                "resident": True,
+                "workers_running": bool(self._launched),
+                "launch_count": int(self._launch_count),
+                "submit_count": int(self._submit_count),
+                "prepare_count": int(self._prepare_count),
+                "worker_request_count": int(self._worker_request_count),
+                "max_requests_per_worker": int(self.max_requests_per_worker),
+                "pool_ready_wait_sec": float(self._ready_wait_sec),
+                "ranks_per_case": int(self.ranks_per_case),
+                "pool_count": int(self.pool_count),
+                "solver_lifecycle": "geometry_scoped_solver_cache",
+            }
+
     def prepare(
         self,
         manifest_path: str | Path,
@@ -457,6 +588,7 @@ class ResidentWarmPoolController:
             jobs = list(manifest.get("jobs") or [])
             if len(jobs) != 1:
                 raise ContractError("Resident solver preparation requires one manifest job")
+            recycled = self._recycle_workers_if_due()
             already_running = self._launched
             self._launch()
             output_root = Path(output_dir).resolve()
@@ -484,11 +616,15 @@ class ResidentWarmPoolController:
                 raise RuntimeError(f"Resident ADflow preparation failed: {done}")
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
             self._prepare_count += 1
+            self._worker_request_count += 1
             return {
                 **summary,
                 "resident": True,
                 "ranks_per_case": self.ranks_per_case,
                 "pool_controller_reused": bool(already_running),
+                "worker_recycled_before_request": bool(recycled),
+                "worker_request_count": int(self._worker_request_count),
+                "max_requests_per_worker": self.max_requests_per_worker,
                 "summary_path": str(summary_path),
             }
 
@@ -529,8 +665,9 @@ class ResidentWarmPoolController:
             if not jobs:
                 raise ContractError("Manifest has no jobs")
             active_pool_count = min(self.pool_count, len(jobs))
+            recycled = self._recycle_workers_if_due()
+            reused = self._launched
             self._launch()
-            reused = self._submit_count > 0 or self._prepare_count > 0
             output_root = Path(output_dir).resolve()
             output_root.mkdir(parents=True, exist_ok=True)
             split_paths = _split_manifest_for_pools(
@@ -616,6 +753,9 @@ class ResidentWarmPoolController:
                 "resident_pool_count": self.pool_count,
                 "ranks_per_case": self.ranks_per_case,
                 "pool_controller_reused": bool(reused),
+                "worker_recycled_before_submit": bool(recycled),
+                "worker_request_count": int(self._worker_request_count + 1),
+                "max_requests_per_worker": self.max_requests_per_worker,
                 "pool_ready_wait_sec": (
                     0.0 if reused else float(self._ready_wait_sec)
                 ),
@@ -629,6 +769,7 @@ class ResidentWarmPoolController:
             controller_summary_path = output_root / "resident_pool_summary.json"
             _write_json_atomic(controller_summary_path, controller_summary)
             self._submit_count += 1
+            self._worker_request_count += 1
             return WarmPoolManifestProjectionResult(
                 manifest_path=str(Path(manifest_path).resolve()),
                 job_count=len(jobs),
@@ -643,6 +784,9 @@ class ResidentWarmPoolController:
                     "primary": True,
                     "resident": True,
                     "pool_controller_reused": bool(reused),
+                    "worker_recycled_before_submit": bool(recycled),
+                    "worker_request_count": int(self._worker_request_count),
+                    "max_requests_per_worker": self.max_requests_per_worker,
                     "pool_ready_wait_sec": (
                         0.0 if reused else float(self._ready_wait_sec)
                     ),
@@ -654,35 +798,7 @@ class ResidentWarmPoolController:
 
     def close(self) -> None:
         with self._lock:
-            if not self._launched:
-                return
-            submit_id = f"shutdown_{int(time.time() * 1_000_000)}"
-            for entry in self._entries:
-                done_path = Path(entry["done_path"])
-                if done_path.exists():
-                    done_path.unlink()
-                _write_json_atomic(
-                    Path(entry["request_path"]),
-                    {
-                        "type": "shutdown",
-                        "submit_id": submit_id,
-                    },
-                )
-            deadline = time.perf_counter() + min(30.0, self.submit_timeout_sec)
-            for entry in self._entries:
-                remaining = max(0.0, deadline - time.perf_counter())
-                try:
-                    self._wait_for_done(
-                        entry,
-                        submit_id=submit_id,
-                        timeout_sec=remaining,
-                    )
-                    entry["proc"].wait(timeout=max(0.0, remaining))
-                except (RuntimeError, TimeoutError, subprocess.TimeoutExpired):
-                    _terminate_process_group(entry["proc"])
-                entry["log_handle"].close()
-            self._entries.clear()
-            self._launched = False
+            self._shutdown_workers()
             self._poisoned = False
 
     def abort(self) -> None:
@@ -710,8 +826,10 @@ def project_manifest_warm_pools(
     submit_timeout_sec: float = 60.0,
     wait_for_manifest_sec: float = 60.0,
     injection_strategy: str = "restart_info",
+    stall_timeout_sec: float = 120.0,
+    max_pool_restarts: int = 3,
 ) -> WarmPoolManifestProjectionResult:
-    """Execute a clean manifest with pre-started independent MPI worker pools."""
+    """Execute a manifest with bounded-stall MPI pools and missing-job retries."""
 
     manifest_path = str(manifest_path)
     if not manifest_path.strip():
@@ -736,6 +854,10 @@ def project_manifest_warm_pools(
         raise ContractError(
             f"pool_count={resolved_pool_count} is larger than manifest job_count={job_count}"
         )
+    if float(stall_timeout_sec) <= 0.0:
+        raise ContractError("stall_timeout_sec must be positive")
+    if int(max_pool_restarts) < 0:
+        raise ContractError("max_pool_restarts cannot be negative")
 
     output_root = (
         Path(output_dir).resolve()
@@ -743,20 +865,6 @@ def project_manifest_warm_pools(
         else Path(manifest_path).resolve().parent / "warm_pools_runtime"
     )
     output_root.mkdir(parents=True, exist_ok=True)
-    split_root = output_root / "split_manifests"
-    split_root.mkdir(parents=True, exist_ok=True)
-    log_root = output_root / "logs"
-    log_root.mkdir(parents=True, exist_ok=True)
-
-    manifest_for_split = {
-        **manifest,
-        "metadata": {
-            **dict(manifest.get("metadata") or {}),
-            "source_manifest": str(Path(manifest_path).resolve()),
-        },
-    }
-    split_payloads = _split_manifest_payloads(manifest_for_split, resolved_pool_count)
-
     env = build_mpi_env(int(mpi_omp_threads), output_root / "mpi_tmp")
     project_root_text = str(PROJECT_ROOT)
     pythonpath = str(env.get("PYTHONPATH") or "")
@@ -765,156 +873,267 @@ def project_manifest_warm_pools(
     )
     launcher = inject_mpi_runtime_env_args(resolve_mpi_launcher(mpi_launcher), env)
     launcher_name = os.path.basename(launcher[0]).lower() if launcher else ""
-
-    entries: list[dict[str, Any]] = []
     controller_t0 = time.perf_counter()
-    for pool_id, split_payload in enumerate(split_payloads):
-        pool_dir = output_root / f"pool_{int(pool_id):04d}"
-        pool_dir.mkdir(parents=True, exist_ok=True)
-        submit_manifest_path = split_root / f"pool_{int(pool_id):04d}.manifest.json"
-        warmup_manifest_path = split_root / f"pool_{int(pool_id):04d}.warmup.json"
-        _write_json_atomic(warmup_manifest_path, dict(split_payload))
-        ready_file = pool_dir / "worker.ready.json"
-        worker_summary_path = pool_dir / "worker_summary.json"
-        log_path = log_root / f"pool_{int(pool_id):04d}.log"
-        pool_launcher = list(launcher)
-        if (
-            (launcher_name.startswith("mpirun") or launcher_name.startswith("mpiexec"))
-            and "-wdir" not in pool_launcher
-            and "--wdir" not in pool_launcher
-        ):
-            pool_launcher.extend(["-wdir", str(pool_dir)])
-        cmd = [
-            *pool_launcher,
-            "-np",
-            str(ranks_per_case),
-            python_executable(),
-            "-m",
-            "NK_resume.solver.worker_service",
-            "--manifest",
-            str(submit_manifest_path),
-            "--warmup-manifest",
-            str(warmup_manifest_path),
-            "--summary",
-            str(worker_summary_path),
-            "--output-dir",
-            str(pool_dir),
-            "--ready-file",
-            str(ready_file),
-            "--wait-for-manifest-sec",
-            str(float(wait_for_manifest_sec)),
-            "--ranks-per-case",
-            str(ranks_per_case),
-            "--pool-id",
-            str(int(pool_id)),
-            "--pool-count",
-            str(int(resolved_pool_count)),
-            "--injection-strategy",
-            str(injection_strategy),
+    submit_deadline = controller_t0 + max(0.0, float(submit_timeout_sec))
+    indexed_jobs: list[dict[str, Any]] = []
+    for index, job in enumerate(jobs):
+        cloned = {str(key): value for key, value in dict(job).items()}
+        metadata = dict(cloned.get("metadata") or {})
+        metadata["original_job_index"] = int(index)
+        cloned["metadata"] = metadata
+        indexed_jobs.append(cloned)
+
+    result_paths = _collect_valid_result_paths(indexed_jobs)
+    initially_reused_count = len(result_paths)
+    attempts: list[dict[str, Any]] = []
+    all_ready_times: list[float] = []
+
+    for attempt_index in range(int(max_pool_restarts) + 1):
+        pending_indices = [
+            index for index in range(job_count) if index not in result_paths
         ]
-        log_handle = log_path.open("w", encoding="utf-8")
-        proc = subprocess.Popen(
-            cmd,
-            stdout=log_handle,
-            stderr=subprocess.STDOUT,
-            env=env,
-            cwd=str(PROJECT_ROOT),
-            start_new_session=True,
-        )
-        entries.append(
-            {
-                "pool_id": int(pool_id),
-                "pool_dir": str(pool_dir),
-                "submit_manifest_path": str(submit_manifest_path),
-                "warmup_manifest_path": str(warmup_manifest_path),
-                "ready_file": str(ready_file),
-                "worker_summary_path": str(worker_summary_path),
-                "log_path": str(log_path),
-                "launch_cmd": [str(token) for token in cmd],
-                "launch_unix_sec": float(time.time()),
-                "proc": proc,
-                "log_handle": log_handle,
-                "split_payload": split_payload,
-            }
-        )
+        if not pending_indices:
+            break
+        if time.perf_counter() >= submit_deadline:
+            break
 
-    try:
-        _wait_for_ready_files(entries, float(ready_timeout_sec))
-        all_ready_unix_sec = float(time.time())
-        for entry in entries:
-            _write_json_atomic(Path(entry["submit_manifest_path"]), dict(entry["split_payload"]))
-            entry["submit_unix_sec"] = float(time.time())
-            entry["job_count"] = int(len(list(entry["split_payload"].get("jobs") or [])))
-    except BaseException:
-        for entry in entries:
-            proc = entry.get("proc")
-            if isinstance(proc, subprocess.Popen):
-                _terminate_process_group(proc)
-            handle = entry.get("log_handle")
-            if handle is not None:
-                handle.close()
-        raise
-
-    submit_deadline = time.perf_counter() + max(0.0, float(submit_timeout_sec))
-    failed = False
-    for entry in entries:
-        proc = entry["proc"]
-        remaining = max(0.0, submit_deadline - time.perf_counter())
-        try:
-            returncode = proc.wait(timeout=remaining if remaining > 0.0 else 0.0)
-        except subprocess.TimeoutExpired:
-            _terminate_process_group(proc)
-            returncode = proc.wait()
-            entry["timed_out"] = True
-        else:
-            entry["timed_out"] = False
-        entry["returncode"] = int(returncode)
-        entry["exit_unix_sec"] = float(time.time())
-        entry["log_handle"].close()
-        if int(returncode) != 0:
-            failed = True
-        summary_path = Path(entry["worker_summary_path"])
-        if summary_path.exists():
-            entry["worker_summary"] = json.loads(summary_path.read_text(encoding="utf-8"))
-        else:
-            failed = True
-        ready_path = Path(entry["ready_file"])
-        if ready_path.exists():
-            entry["ready_payload"] = json.loads(ready_path.read_text(encoding="utf-8"))
-        entry.pop("proc", None)
-        entry.pop("log_handle", None)
-        entry.pop("split_payload", None)
-
-    if failed:
-        failure_summary = {
-            str(entry["pool_id"]): {
-                "returncode": entry.get("returncode"),
-                "timed_out": entry.get("timed_out"),
-                "log_path": entry.get("log_path"),
-                "worker_summary_path": entry.get("worker_summary_path"),
-            }
-            for entry in entries
-            if int(entry.get("returncode", 1)) != 0
-            or not Path(str(entry.get("worker_summary_path"))).exists()
+        attempt_pool_count = min(int(resolved_pool_count), len(pending_indices))
+        attempt_root = output_root / f"attempt_{int(attempt_index):03d}"
+        split_root = attempt_root / "split_manifests"
+        log_root = attempt_root / "logs"
+        split_root.mkdir(parents=True, exist_ok=True)
+        log_root.mkdir(parents=True, exist_ok=True)
+        pending_manifest = {
+            **manifest,
+            "jobs": [indexed_jobs[index] for index in pending_indices],
+            "metadata": {
+                **dict(manifest.get("metadata") or {}),
+                "source_manifest": str(Path(manifest_path).resolve()),
+                "warm_pool_attempt": int(attempt_index),
+            },
         }
-        raise RuntimeError(f"Warm pool execution failed: {failure_summary}")
+        split_payloads = _split_manifest_payloads(
+            pending_manifest,
+            attempt_pool_count,
+        )
+        entries: list[dict[str, Any]] = []
+        attempt_t0 = time.perf_counter()
+        ready_error = ""
 
-    result_paths: dict[int, str] = {}
-    for entry in entries:
-        summary = dict(entry.get("worker_summary") or {})
-        for key, value in dict(summary.get("result_paths_by_index") or {}).items():
-            result_paths[int(key)] = str(value)
+        for pool_id, split_payload in enumerate(split_payloads):
+            pool_dir = attempt_root / f"pool_{int(pool_id):04d}"
+            pool_dir.mkdir(parents=True, exist_ok=True)
+            submit_manifest_path = split_root / f"pool_{int(pool_id):04d}.manifest.json"
+            warmup_manifest_path = split_root / f"pool_{int(pool_id):04d}.warmup.json"
+            ready_file = pool_dir / "worker.ready.json"
+            worker_summary_path = pool_dir / "worker_summary.json"
+            log_path = log_root / f"pool_{int(pool_id):04d}.log"
+            submit_manifest_path.unlink(missing_ok=True)
+            ready_file.unlink(missing_ok=True)
+            worker_summary_path.unlink(missing_ok=True)
+            _write_json_atomic(warmup_manifest_path, dict(split_payload))
+            pool_launcher = list(launcher)
+            if (
+                (
+                    launcher_name.startswith("mpirun")
+                    or launcher_name.startswith("mpiexec")
+                )
+                and "-wdir" not in pool_launcher
+                and "--wdir" not in pool_launcher
+            ):
+                pool_launcher.extend(["-wdir", str(pool_dir)])
+            cmd = [
+                *pool_launcher,
+                "-np",
+                str(ranks_per_case),
+                python_executable(),
+                "-m",
+                "NK_resume.solver.worker_service",
+                "--manifest",
+                str(submit_manifest_path),
+                "--warmup-manifest",
+                str(warmup_manifest_path),
+                "--summary",
+                str(worker_summary_path),
+                "--output-dir",
+                str(pool_dir),
+                "--ready-file",
+                str(ready_file),
+                "--wait-for-manifest-sec",
+                str(float(wait_for_manifest_sec)),
+                "--ranks-per-case",
+                str(ranks_per_case),
+                "--pool-id",
+                str(int(pool_id)),
+                "--pool-count",
+                str(int(attempt_pool_count)),
+                "--injection-strategy",
+                str(injection_strategy),
+            ]
+            log_handle = log_path.open("w", encoding="utf-8")
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=log_handle,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                    cwd=str(PROJECT_ROOT),
+                    start_new_session=True,
+                )
+            except OSError as error:
+                log_handle.close()
+                ready_error = f"Warm worker launch failed: {error}"
+                break
+            entries.append(
+                {
+                    "attempt": int(attempt_index),
+                    "pool_id": int(pool_id),
+                    "pool_dir": str(pool_dir),
+                    "submit_manifest_path": str(submit_manifest_path),
+                    "warmup_manifest_path": str(warmup_manifest_path),
+                    "ready_file": str(ready_file),
+                    "worker_summary_path": str(worker_summary_path),
+                    "log_path": str(log_path),
+                    "launch_cmd": [str(token) for token in cmd],
+                    "launch_unix_sec": float(time.time()),
+                    "proc": proc,
+                    "log_handle": log_handle,
+                    "split_payload": split_payload,
+                }
+            )
+
+        if not ready_error:
+            try:
+                ready_budget = min(
+                    float(ready_timeout_sec),
+                    max(0.0, submit_deadline - time.perf_counter()),
+                )
+                _wait_for_ready_files(entries, ready_budget)
+                all_ready_unix_sec = float(time.time())
+                all_ready_times.append(all_ready_unix_sec)
+                for entry in entries:
+                    split_payload = dict(entry["split_payload"])
+                    _write_json_atomic(
+                        Path(entry["submit_manifest_path"]), split_payload
+                    )
+                    entry["submit_unix_sec"] = float(time.time())
+                    entry["job_count"] = int(
+                        len(list(split_payload.get("jobs") or []))
+                    )
+                    entry["completed_count"] = 0
+                    entry["pending_result_jobs"] = list(
+                        split_payload.get("jobs") or []
+                    )
+                    entry["last_progress_monotonic"] = time.perf_counter()
+                    entry["timed_out"] = False
+                    entry["stall_timed_out"] = False
+            except (RuntimeError, TimeoutError) as error:
+                ready_error = str(error)
+        if ready_error:
+            for entry in entries:
+                _terminate_process_group(entry["proc"])
+
+        unfinished = list(entries) if not ready_error else []
+        while unfinished:
+            now = time.perf_counter()
+            for entry in tuple(unfinished):
+                still_pending = []
+                newly_completed = 0
+                for job in entry["pending_result_jobs"]:
+                    if _valid_result_path(job) is None:
+                        still_pending.append(job)
+                    else:
+                        newly_completed += 1
+                entry["pending_result_jobs"] = still_pending
+                completed_count = int(entry["completed_count"]) + newly_completed
+                if completed_count > int(entry["completed_count"]):
+                    entry["completed_count"] = int(completed_count)
+                    entry["last_progress_monotonic"] = float(now)
+                    entry["last_progress_unix_sec"] = float(time.time())
+                proc = entry["proc"]
+                if proc.poll() is not None:
+                    unfinished.remove(entry)
+                    continue
+                if now >= submit_deadline:
+                    entry["timed_out"] = True
+                    _terminate_process_group(proc)
+                    unfinished.remove(entry)
+                    continue
+                if now - float(entry["last_progress_monotonic"]) >= float(
+                    stall_timeout_sec
+                ):
+                    entry["stall_timed_out"] = True
+                    _terminate_process_group(proc)
+                    unfinished.remove(entry)
+            if unfinished:
+                time.sleep(0.25)
+
+        for entry in entries:
+            proc = entry["proc"]
+            if proc.poll() is None:
+                _terminate_process_group(proc)
+            entry["returncode"] = int(proc.wait())
+            entry["exit_unix_sec"] = float(time.time())
+            entry["log_handle"].close()
+            summary_path = Path(entry["worker_summary_path"])
+            if summary_path.exists():
+                entry["worker_summary"] = json.loads(
+                    summary_path.read_text(encoding="utf-8")
+                )
+            ready_path = Path(entry["ready_file"])
+            if ready_path.exists():
+                entry["ready_payload"] = json.loads(
+                    ready_path.read_text(encoding="utf-8")
+                )
+            entry.pop("proc", None)
+            entry.pop("log_handle", None)
+            entry.pop("split_payload", None)
+            entry.pop("pending_result_jobs", None)
+            entry.pop("last_progress_monotonic", None)
+
+        result_paths = _collect_valid_result_paths(indexed_jobs)
+        remaining_count = job_count - len(result_paths)
+        attempts.append(
+            {
+                "attempt": int(attempt_index),
+                "pending_at_start": int(len(pending_indices)),
+                "completed_in_attempt": int(
+                    len(pending_indices) - remaining_count
+                ),
+                "remaining_after_attempt": int(remaining_count),
+                "ready_error": ready_error,
+                "wall_sec": float(time.perf_counter() - attempt_t0),
+                "pools": entries,
+            }
+        )
+
     missing = [index for index in range(job_count) if index not in result_paths]
+    synthesized_failure_count = 0
     if missing:
-        raise ContractError(f"Warm pool execution did not produce jobs: {missing}")
+        reason = (
+            f"Warm pools left {len(missing)} jobs after "
+            f"{len(attempts)} attempts with stall_timeout_sec={stall_timeout_sec}"
+        )
+        non_sparse: list[int] = []
+        for index in missing:
+            try:
+                result_paths[index] = _write_sparse_pool_failure(
+                    indexed_jobs[index],
+                    attempt_count=len(attempts),
+                    reason=reason,
+                )
+            except ContractError:
+                non_sparse.append(index)
+        synthesized_failure_count = len(missing) - len(non_sparse)
+        if non_sparse:
+            raise RuntimeError(
+                f"Warm pool execution exhausted retries for jobs: {non_sparse}"
+            )
 
     total_wall_sec = float(time.perf_counter() - controller_t0)
     submit_to_finish_wall_sec = 0.0
-    if entries:
-        submit_to_finish_wall_sec = max(
-            float(entry.get("exit_unix_sec", all_ready_unix_sec)) - float(all_ready_unix_sec)
-            for entry in entries
-        )
+    if all_ready_times:
+        submit_to_finish_wall_sec = float(time.time()) - float(all_ready_times[0])
     controller_summary = {
         "schema_version": "warm_pool_controller_summary_v1",
         "mode": "nk_resume_warm_pools",
@@ -926,10 +1145,16 @@ def project_manifest_warm_pools(
         "ranks_per_case": int(ranks_per_case),
         "injection_strategy": str(injection_strategy),
         "launcher_env": interesting_env_subset(env),
-        "all_ready_unix_sec": float(all_ready_unix_sec),
+        "all_ready_unix_sec": (
+            float(all_ready_times[0]) if all_ready_times else None
+        ),
         "total_wall_sec": float(total_wall_sec),
         "submit_to_finish_wall_sec": float(submit_to_finish_wall_sec),
-        "pools": entries,
+        "stall_timeout_sec": float(stall_timeout_sec),
+        "max_pool_restarts": int(max_pool_restarts),
+        "initially_reused_count": int(initially_reused_count),
+        "synthesized_failure_count": int(synthesized_failure_count),
+        "attempts": attempts,
     }
     controller_summary_path = output_root / "warm_pool_controller_summary.json"
     _write_json_atomic(controller_summary_path, controller_summary)
@@ -942,7 +1167,12 @@ def project_manifest_warm_pools(
         result_paths=tuple(result_paths[index] for index in range(job_count)),
         status_paths=tuple(
             [str(controller_summary_path)]
-            + [str(Path(entry["worker_summary_path"])) for entry in entries]
+            + [
+                str(Path(entry["worker_summary_path"]))
+                for attempt in attempts
+                for entry in list(attempt.get("pools") or [])
+                if Path(str(entry["worker_summary_path"])).is_file()
+            ]
         ),
         metadata={
             "primary": True,
@@ -951,5 +1181,8 @@ def project_manifest_warm_pools(
             "total_wall_sec": float(total_wall_sec),
             "submit_to_finish_wall_sec": float(submit_to_finish_wall_sec),
             "pool_count_source": pool_count_source,
+            "initially_reused_count": int(initially_reused_count),
+            "attempt_count": int(len(attempts)),
+            "synthesized_failure_count": int(synthesized_failure_count),
         },
     )
