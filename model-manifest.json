@@ -5,12 +5,13 @@
   "paper": "https://arxiv.org/abs/2608.04400",
   "hosting": {
     "provider": "huggingface",
-    "repository": "xzztj/surrogate-newton-cfd-fsb-dit-airfoil-inference",
-    "revision": "31ffab13a6ad1f95f32c79615e5213fe6c38023e",
-    "base_url": "https://huggingface.co/xzztj/surrogate-newton-cfd-fsb-dit-airfoil-inference/resolve/31ffab13a6ad1f95f32c79615e5213fe6c38023e"
+    "repository": "xzztj/surrogate-newton-cfd-checkpoints",
+    "revision": "main",
+    "base_url": "https://huggingface.co/xzztj/surrogate-newton-cfd-checkpoints/resolve/main/airfoil_2d"
   },
   "model": {
     "filename": "fsb-dit-airfoil-2608.04400-inference.pt",
+    "remote_filename": "model.pt",
     "format": "surrogate-newton-inference-v1",
     "checkpoint_type": "inference_only",
     "weights": "ema",

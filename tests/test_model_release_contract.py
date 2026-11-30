@@ -1,4 +1,4 @@
-"""Contracts for the immutable public inference-model release."""
+"""Contracts for the public airfoil inference-model release."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ DOWNLOADER = REPO_ROOT / "scripts/download_checkpoint.sh"
 
 
 class ModelReleaseContractTests(unittest.TestCase):
-    def test_manifest_pins_hugging_face_commit_and_inference_checkpoint(self) -> None:
+    def test_manifest_points_to_unified_hugging_face_airfoil_release(self) -> None:
         manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
         hosting = manifest["hosting"]
         revision = hosting["revision"]
@@ -26,12 +26,12 @@ class ModelReleaseContractTests(unittest.TestCase):
         self.assertEqual(hosting["provider"], "huggingface")
         self.assertEqual(
             hosting["repository"],
-            "xzztj/surrogate-newton-cfd-fsb-dit-airfoil-inference",
+            "xzztj/surrogate-newton-cfd-checkpoints",
         )
-        self.assertRegex(revision, r"^[0-9a-f]{40}$")
+        self.assertEqual(revision, "main")
         self.assertEqual(
             hosting["base_url"],
-            f"https://huggingface.co/{hosting['repository']}/resolve/{revision}",
+            f"https://huggingface.co/{hosting['repository']}/resolve/{revision}/airfoil_2d",
         )
         self.assertEqual(
             manifest["release"],
@@ -42,7 +42,8 @@ class ModelReleaseContractTests(unittest.TestCase):
         self.assertEqual(model["checkpoint_type"], "inference_only")
         self.assertEqual(model["weights"], "ema")
         self.assertFalse(model["resume_training"])
-        self.assertTrue(model["filename"].endswith("-inference.pt"))
+        self.assertEqual(model["filename"], "fsb-dit-airfoil-2608.04400-inference.pt")
+        self.assertEqual(model["remote_filename"], "model.pt")
         self.assertEqual(len(model["sha256"]), 64)
         self.assertGreater(model["size_bytes"], 0)
         self.assertLess(model["size_bytes"], 500_000_000)
@@ -70,8 +71,9 @@ class ModelReleaseContractTests(unittest.TestCase):
                 "test-inference.pt": b"verified inference checkpoint\n",
                 "test-stats.json": b'{"version": "test"}\n',
             }
+            remote_names = {"test-inference.pt": "model.pt", "test-stats.json": "test-stats.json"}
             for filename, content in artifact_contents.items():
-                (fixtures / filename).write_bytes(content)
+                (fixtures / remote_names[filename]).write_bytes(content)
 
             manifest = {
                 "hosting": {"base_url": ""},
@@ -80,10 +82,8 @@ class ModelReleaseContractTests(unittest.TestCase):
                     "test-stats.json", artifact_contents
                 ),
             }
-            manifest["hosting"]["base_url"] = (
-                "https://huggingface.co/test/repo/resolve/"
-                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-            )
+            manifest["model"]["remote_filename"] = remote_names["test-inference.pt"]
+            manifest["hosting"]["base_url"] = "https://huggingface.co/test/repo/resolve/main/airfoil_2d"
             manifest_path = temp_dir / "manifest.json"
             manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
 
@@ -151,7 +151,7 @@ class ModelReleaseContractTests(unittest.TestCase):
             base_url = manifest["hosting"]["base_url"]
             self.assertEqual(
                 (temp_dir / "curl.log").read_text(encoding="utf-8").splitlines(),
-                [f"{base_url}/{filename}" for filename in artifact_contents],
+                [f"{base_url}/{filename}" for filename in remote_names.values()],
             )
 
             second_result = subprocess.run(

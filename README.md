@@ -1,8 +1,7 @@
 # Surrogate–Newton CFD
 
 Surrogate–Newton CFD is the reference implementation accompanying
-[*Reliable and efficient steady CFD from surrogate predictions through
-Newton–Krylov correction*](https://arxiv.org/abs/2608.04400).
+[*Surrogate–Newton coupling enables fast and reliable steady CFD for out-of-distribution geometries*](https://arxiv.org/abs/2608.04400).
 
 The surrogate supplies a global estimate of a steady turbulent flow field;
 ADflow then evaluates and corrects that state with its native Newton–Krylov
@@ -117,17 +116,19 @@ and apply only this project's locked revisions and verification checks; see
 
 Download the inference-only EMA checkpoint and its matching normalization
 statistics from the
-[Hugging Face model release](https://huggingface.co/xzztj/surrogate-newton-cfd-fsb-dit-airfoil-inference):
+[Hugging Face model release](https://huggingface.co/xzztj/surrogate-newton-cfd-checkpoints):
 
 ```bash
 scripts/download_checkpoint.sh artifacts
 ```
 
-The downloader reads an immutable Hugging Face revision from
-`model-manifest.json`, resumes a partial transfer, verifies size and SHA-256,
-and only then renames it to the final filename. Set
-`SURROGATE_NEWTON_ASSET_BASE_URL` only when using an approved mirror that has
-the same two filenames and bytes.
+The downloader fetches [airfoil_2d/model.pt](https://huggingface.co/xzztj/surrogate-newton-cfd-checkpoints/resolve/main/airfoil_2d/model.pt)
+and [airfoil_2d/turbulent-scale-stats.json](https://huggingface.co/xzztj/surrogate-newton-cfd-checkpoints/resolve/main/airfoil_2d/turbulent-scale-stats.json).
+It reads the download locations from `model-manifest.json`, resumes partial
+transfers, and verifies file sizes and SHA-256 before saving the local artifacts.
+The local checkpoint filename is `fsb-dit-airfoil-2608.04400-inference.pt`.
+Set `SURROGATE_NEWTON_ASSET_BASE_URL` when using a mirror that serves both
+remote filenames with the same bytes.
 
 The 362 MB checkpoint contains the EMA-applied model state used by inference.
 It intentionally excludes the optimizer, scheduler, training history, and

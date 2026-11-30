@@ -30,8 +30,9 @@ file_sha256() {
 
 download_and_verify() {
     filename=$1
-    expected_sha256=$2
-    expected_size=$3
+    remote_filename=$2
+    expected_sha256=$3
+    expected_size=$4
     target="$artifact_dir/$filename"
     partial="$target.part"
 
@@ -53,7 +54,7 @@ download_and_verify() {
         --retry 3 \
         --continue-at - \
         --output "$partial" \
-        "${base_url%/}/$filename"
+        "${base_url%/}/$remote_filename"
 
     actual_size=$(file_size "$partial")
     if [[ "$actual_size" != "$expected_size" ]] \
@@ -84,16 +85,18 @@ print(base_url)
 for key in ("model", "normalization_statistics"):
     item = manifest[key]
     filename = item["filename"]
-    if Path(filename).name != filename:
-        raise SystemExit(f"unsafe artifact filename: {filename}")
-    print(f"{filename}\t{item['sha256']}\t{item['size_bytes']}")
+    remote_filename = item.get("remote_filename", filename)
+    for name in (filename, remote_filename):
+        if not name or Path(name).name != name or name in {".", ".."}:
+            raise SystemExit(f"unsafe artifact filename: {name}")
+    print(f"{filename}\t{remote_filename}\t{item['sha256']}\t{item['size_bytes']}")
 PY
 )
 manifest_base_url=${manifest_output%%$'\n'*}
 base_url=${SURROGATE_NEWTON_ASSET_BASE_URL:-$manifest_base_url}
 artifact_output=${manifest_output#*$'\n'}
 
-while IFS=$'\t' read -r filename sha256 size_bytes; do
+while IFS=$'\t' read -r filename remote_filename sha256 size_bytes; do
     [[ -n "$filename" ]] || continue
-    download_and_verify "$filename" "$sha256" "$size_bytes"
+    download_and_verify "$filename" "$remote_filename" "$sha256" "$size_bytes"
 done <<<"$artifact_output"
