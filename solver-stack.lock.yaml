@@ -54,4 +54,4 @@ cgnsutilities:
 notes:
   - The ADflow debug tree is not part of the public solver stack.
   - Build fixes may need adjustment for another compiler, MPI, PETSc, or METIS installation.
-  - CGNS is built from the exact source commit used by the aerolab3 golden run.
+  - CGNS is built from the exact source commit used by the reference acceptance run.

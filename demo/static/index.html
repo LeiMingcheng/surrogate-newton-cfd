@@ -149,21 +149,21 @@
         <div class="section-intro page-width inset">
           <h2>Extension to three-dimensional wings</h2>
           <p>
-            We further evaluate the same coupling principle on flying-wing configurations with planforms deliberately shifted beyond the training distribution. Full-wing surface fields show the recovered three-dimensional structure, while spanwise sections expose the corresponding pressure-field correction in detail.
+            The wing benchmark spans geometries derived from section and planform optimization. The data compare geometric shift, accuracy and representative surface recovery.
           </p>
         </div>
         <div class="three-dimensional-grid">
           <figure class="figure-panel">
-            <a class="figure-image-link" href="./assets/figure-sources/fig6_a_geometry_ood.pdf" aria-label="Open Figure 6a as a PDF"><img src="./assets/figures/fig6_a_geometry_ood.png" alt="Training, validation, and out-of-distribution flying-wing planform examples and distance distributions" loading="lazy"></a>
-            <figcaption><strong>(a) Controlled planform shift.</strong> Five OOD groups move systematically beyond the training and validation planform support.</figcaption>
+            <a class="figure-image-link" href="./assets/figure-sources/fig6_a_geometry_ood.pdf" aria-label="Open Figure 6a as a PDF"><img src="./assets/figures/fig6_a_geometry_ood.png" alt="Wing section and planform geometry distances for the training and benchmark populations" loading="lazy"></a>
+            <figcaption><strong>(a) Geometric shift.</strong> The section and planform distributions use separate distance scales normalized by the training population.</figcaption>
           </figure>
           <figure class="figure-panel">
-            <a class="figure-image-link" href="./assets/figure-sources/fig6_c_surface_cp_recovery.pdf" aria-label="Open Figure 6c as a PDF"><img src="./assets/figures/fig6_c_surface_cp_recovery.png" alt="Full flying-wing surface pressure comparison and errors for CFD, surrogate prediction, and Newton-Krylov correction" loading="lazy"></a>
-            <figcaption><strong>(c) Three-dimensional surface recovery.</strong> Full-wing surface pressure maps show that NK15 restores the converged spatial structure and strongly suppresses the surrogate error.</figcaption>
+            <a class="figure-image-link" href="./assets/figure-sources/fig6_c_surface_cp_recovery.pdf" aria-label="Open Figure 6c as a PDF"><img src="./assets/figures/fig6_c_surface_cp_recovery.png" alt="Weighted force and pressure field error distributions for the wing benchmark" loading="lazy"></a>
+            <figcaption><strong>(c) Wing accuracy.</strong> Paired force and pressure errors use all 1,085 flow cases.</figcaption>
           </figure>
           <figure class="figure-panel">
-            <a class="figure-image-link" href="./assets/figure-sources/fig6_d_pressure_flow_recovery.pdf" aria-label="Open Figure 6d as a PDF"><img src="./assets/figures/fig6_d_pressure_flow_recovery.png" alt="Three flying-wing sectional pressure fields comparing CFD, surrogate prediction, Newton-Krylov correction, and their errors" loading="lazy"></a>
-            <figcaption><strong>(d) Spanwise pressure-field recovery.</strong> At three wing sections, NK15 reduces the surrogate pressure-field error and recovers the converged CFD structure.</figcaption>
+            <a class="figure-image-link" href="./assets/figure-sources/fig6_d_pressure_flow_recovery.pdf" aria-label="Open Figure 6d as a PDF"><img src="./assets/figures/fig6_d_pressure_flow_recovery.png" alt="Pressure fields and spanwise pressure profiles for two representative wings" loading="lazy"></a>
+            <figcaption><strong>(d) Representative wing pressure fields.</strong> The pressure profiles show the two wing cases at three semispan stations. Insets show the shock regions.</figcaption>
           </figure>
         </div>
       </section>

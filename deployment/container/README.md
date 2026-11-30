@@ -82,26 +82,26 @@ report. Do not publish `latest` as the production reference.
 
 When the server can reach package mirrors but GitHub source and large-file
 transfer is slow or unavailable, package the four locked solver repositories
-on aerolab3:
+from local checkouts of the pinned sources:
 
 ```bash
 scripts/package_solver_bundles.sh \
-  --pyhyp /root/shared-nvme/public-repos/pyhyp \
-  --adflow /root/shared-nvme/public-repos/adflow \
-  --cgns /root/shared-nvme/build_libraries/CGNS \
-  --cgnsutilities /root/shared-nvme/build_libraries/cgnsutilities \
-  --output /root/shared-nvme/release-inputs/solver-bundles-2608.04400-v2
+  --pyhyp ../pyhyp \
+  --adflow ../adflow \
+  --cgns ../CGNS \
+  --cgnsutilities ../cgnsutilities \
+  --output ../release-inputs/solver-bundles-2608.04400-v2
 
-cd /root/shared-nvme/release-inputs/solver-bundles-2608.04400-v2
+cd ../release-inputs/solver-bundles-2608.04400-v2
 sha256sum --check SHA256SUMS
 ```
 
 The formal large inputs are kept outside Git:
 
 ```text
-/root/shared-nvme/release-inputs/miniforge-26.3.2-2/
+../release-inputs/miniforge-26.3.2-2/
   Miniforge3-26.3.2-2-Linux-x86_64.sh
-/root/shared-nvme/release-inputs/python-wheels-cu128-2.8.0/
+../release-inputs/python-wheels-cu128-2.8.0/
   torch-2.8.0+cu128-cp310-cp310-manylinux_2_28_x86_64.whl
 ```
 

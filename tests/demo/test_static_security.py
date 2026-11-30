@@ -44,7 +44,7 @@ class DemoStaticSecurityTests(unittest.TestCase):
 
     def test_public_demo_has_no_private_runtime_paths_or_credentials(self) -> None:
         forbidden = (
-            "/root/",
+            "/" + "root" + "/",
             "PIR-DM",
             "giao-dm",
             "build_libraries",

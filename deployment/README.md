@@ -67,7 +67,7 @@ python deployment/smoke_check.py \
   --result-dir outputs/rae2822
 ```
 
-The sanitized aerolab3 numerical baseline records `repeated_nk`. Generate the
+The archived numerical baseline records `repeated_nk`. Generate the
 matching result explicitly before the comparison:
 
 ```bash

@@ -271,7 +271,7 @@ class DemoApiTests(unittest.TestCase):
                 self.assertGreaterEqual(status, 400)
                 self.assertLess(status, 500)
                 self.assertFalse(response["ok"])
-                self.assertNotIn("/root/", str(response))
+                self.assertNotIn("/" + "root" + "/", str(response))
                 self.assertNotIn("Traceback", str(response))
 
     def test_upload_extension_is_checked(self) -> None:

@@ -9,6 +9,20 @@ ADflow then evaluates and corrects that state with its native Newton–Krylov
 solver. The first public release is intentionally limited to the complete
 two-dimensional airfoil workflow.
 
+## Paper data and verification
+
+The airfoil code accompanies the companion [wing implementation](https://github.com/LeiMingcheng/structured-wing-surrogate-cfd). The data deposit includes the airfoil demonstration and figure data. The Zenodo record and model repository should be cited using the persistent identifiers listed in the paper.
+
+On a CPU, extract the airfoil demo and run the archive check. Python 3.10 with NumPy is sufficient. Matplotlib is needed only for the optional plot.
+
+```bash
+python scripts/check_paper_demo.py --case ../airfoil-demo
+```
+
+The check prints the five-channel field shape, (5, 84, 304), and pressure mean squared errors before and after Newton–Krylov correction. It verifies both against the shipped case metadata and confirms that correction reduces the error.
+
+For a fresh optimization-ready inference and correction run, use the Linux x86-64 NVIDIA path under [Deployment](deployment/README.md). The solver locks identify the corresponding ADflow and pyHyp builds. The packaged model check and the RAE2822 acceptance workflow have separate inputs and expected outputs.
+
 ## Scope
 
 Included:
@@ -138,7 +152,7 @@ export DEMO_AIRFOIL_LIBRARY_ROOT=/path/to/demo-assets-uiuc-v1/uiuc
 
 See [the demo guide](demo/README.md) for configuration and SSH tunnelling.
 
-The included sanitized aerolab3 numerical baseline records `repeated_nk`.
+The included archived numerical baseline records `repeated_nk`.
 Reproduce that explicit mode and compare it using:
 
 ```bash
