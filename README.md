@@ -10,7 +10,7 @@ two-dimensional airfoil workflow.
 
 ## Paper data and verification
 
-The airfoil code accompanies the companion [wing implementation](https://github.com/LeiMingcheng/structured-wing-surrogate-cfd). The data deposit includes the airfoil demonstration and figure data. The Zenodo record and model repository should be cited using the persistent identifiers listed in the paper.
+The airfoil code accompanies the companion [wing implementation](https://github.com/LeiMingcheng/structured-wing-surrogate-cfd). The data deposit includes the airfoil demonstration and figure data. Cite the [Figshare dataset](https://doi.org/10.6084/m9.figshare.35160028) and the [Hugging Face model repository](https://huggingface.co/xzztj/surrogate-newton-cfd-checkpoints) when using the paper’s data and checkpoints.
 
 On a CPU, extract the airfoil demo and run the archive check. Python 3.10 with NumPy is sufficient. Matplotlib is needed only for the optional plot.
 
